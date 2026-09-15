@@ -100,5 +100,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes
+          gh release create "$GITHUB_REF_NAME" release/*
+          --repo "$GITHUB_REPOSITORY"
+          --verify-tag
+          --generate-notes
           --notes "The Windows binaries and MSI in this release are not Authenticode-signed. Verify the published SHA-256 checksum and GitHub artifact attestation before testing."
