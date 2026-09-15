@@ -115,12 +115,26 @@ jobs:
         with:
           subject-path: release/*.msi
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh release create "$GITHUB_REF_NAME" release/*
-          --repo "$GITHUB_REPOSITORY"
-          --verify-tag
-          --generate-notes
-          --notes "The Windows binaries and MSI in this release are not Authenticode-signed. Verify the published SHA-256 checksum and GitHub artifact attestation before testing."
+        run: |
+          set -euo pipefail
+
+          TAG="$GITHUB_REF_NAME"
+          REPO="$GITHUB_REPOSITORY"
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; replacing assets."
+            gh release upload "$TAG" release/* \
+              --repo "$REPO" \
+              --clobber
+          else
+            echo "Creating release $TAG."
+            gh release create "$TAG" release/* \
+              --repo "$REPO" \
+              --verify-tag \
+              --generate-notes \
+              --notes "The Windows binaries and MSI in this release are not Authenticode-signed. Verify the published SHA-256 checksum and GitHub artifact attestation before testing."
+          fi
