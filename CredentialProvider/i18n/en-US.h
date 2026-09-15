@@ -10,7 +10,7 @@ namespace i18n
 		L"Local account password + security key",
 		L"",
 		L"Local user",
-		L"Windows password",
+		L"Password",
 		L"Security key PIN",
 		L"New Windows password",
 		L"Confirm new password",

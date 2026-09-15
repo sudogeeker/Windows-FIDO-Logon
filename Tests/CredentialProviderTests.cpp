@@ -152,8 +152,8 @@ namespace
 		CheckState(a, FID_PASSWORD, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_FOCUSED);
 		CheckState(o, FID_USERNAME, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_FOCUSED);
 		CheckState(a, FID_LARGE_TEXT, CPFS_HIDDEN, CPFIS_NONE);
-		Check(Text(a, FID_SMALL_TEXT) == UiText(UiTextId::EnterPasswordPrompt), "bound-user prompt wrong");
-		Check(Text(o, FID_SMALL_TEXT) == UiText(UiTextId::SelectUserAndPasswordPrompt), "other-user prompt wrong");
+		Check(Text(a, FID_SMALL_TEXT).empty(), "bound-user tile shows an initial prompt");
+		Check(Text(o, FID_SMALL_TEXT).empty(), "other-user tile shows an initial prompt");
 		Check(alice.SetStringValue(FID_USERNAME, L"bob") == E_ACCESSDENIED, "bound identity was editable");
 		for (const auto field : { FID_PASSWORD, FID_FIDO_PIN, FID_NEW_PASS_1, FID_NEW_PASS_2 })
 		{

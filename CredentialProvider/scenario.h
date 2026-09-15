@@ -72,7 +72,7 @@ static CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR s_rgScenarioCredProvFieldDescriptors
 	{ FID_LARGE_TEXT, CPFT_LARGE_TEXT, const_cast<LPWSTR>(L"Windows FIDO Logon") },
 	{ FID_SMALL_TEXT, CPFT_SMALL_TEXT, const_cast<LPWSTR>(L"") },
 	{ FID_USERNAME, CPFT_EDIT_TEXT, const_cast<LPWSTR>(L"Local user") },
-	{ FID_PASSWORD, CPFT_PASSWORD_TEXT, const_cast<LPWSTR>(L"Windows password") },
+	{ FID_PASSWORD, CPFT_PASSWORD_TEXT, const_cast<LPWSTR>(L"Password") },
 	{ FID_FIDO_PIN, CPFT_PASSWORD_TEXT, const_cast<LPWSTR>(L"Security key PIN") },
 	{ FID_NEW_PASS_1, CPFT_PASSWORD_TEXT, const_cast<LPWSTR>(L"New Windows password") },
 	{ FID_NEW_PASS_2, CPFT_PASSWORD_TEXT, const_cast<LPWSTR>(L"Confirm new password") },

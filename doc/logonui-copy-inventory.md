@@ -1,6 +1,6 @@
 # LogonUI 文案精修清单
 
-更新日期：2026-09-07。下表为本轮精简后的源码文案；编号沿用首次盘点，便于继续逐条讨论。
+更新日期：2026-09-15。下表为本轮精简后的源码文案；编号沿用首次盘点，便于继续逐条讨论。
 
 范围：本项目 Credential Provider 的登录、解锁界面。Windows 自带系统文案不在本仓库中。英文和简体中文共用同一份 UiTextId 表，其中 SelectUserAndPassword 保留为空；Subtitle 仅为字段描述标签；产品大标题隐藏。
 
@@ -12,7 +12,7 @@
 | L02 | Subtitle（小字字段描述标签） | 本地账户密码和安全密钥 | Local account password + security key |
 | M01 | SelectUserAndPassword | （空） | （空） |
 | L03 | LocalUserLabel | 本地用户 | Local user |
-| L04 | WindowsPasswordLabel | Windows 密码 | Windows password |
+| L04 | WindowsPasswordLabel | 密码 | Password |
 | L05 | SecurityKeyPinLabel | 安全密钥 PIN | Security key PIN |
 | L07 | NewPasswordLabel | 新 Windows 密码 | New Windows password |
 | L08 | ConfirmPasswordLabel | 确认新密码 | Confirm new password |
@@ -39,8 +39,8 @@
 
 ## 显示与重试行为
 
-- FID_SMALL_TEXT 在用户名/密码、安全密钥和修改密码三个阶段均显示；绑定用户时初始内容为 M18，“其他用户”时为 M02，L02 只描述该字段本身，并非持久副标题。
-- Connect 过程中的提示会同时通过 IQueryContinueWithStatus::SetStatusMessage 和 FID_SMALL_TEXT 提交给 LogonUI；后续消息会替换前一条，完整重置时恢复对应的初始提示。
+- FID_SMALL_TEXT 在用户名/密码、安全密钥和修改密码三个阶段均显示；绑定用户和“其他用户”的初始内容均为空；提交时缺少输入才显示 M18 或 M02，L02 只描述该字段本身，并非持久副标题。
+- Connect 过程中的提示会同时通过 IQueryContinueWithStatus::SetStatusMessage 和 FID_SMALL_TEXT 提交给 LogonUI；后续消息会替换前一条，完整重置时清空提示。
 - ReportResult 的主状态或子状态为 STATUS_WRONG_PASSWORD 时，在错误区返回 M16；其他一般失败返回 M17。STATUS_LOGON_FAILURE 本身不足以认定密码错误。
 - 密码过期或必须修改时，在错误/警告区返回 M15；修改密码输入校验或打包失败仍返回 M14。
 - PIN 转换为本次设备调用使用的临时值后，立即清空配置、字段缓冲区和 LogonUI 输入框；设备调用结束后清零临时值。

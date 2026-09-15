@@ -10,7 +10,7 @@ namespace i18n
 		L"本地账户密码和安全密钥",
 		L"",
 		L"本地用户",
-		L"Windows 密码",
+		L"密码",
 		L"安全密钥 PIN",
 		L"新 Windows 密码",
 		L"确认新密码",

@@ -90,7 +90,7 @@ HRESULT CCredential::Initialize(const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR* desc
 	_configuration->credential.password = password ? password : L"";
 	_userSid = userSid ? userSid : L"";
 	const std::pair<FIELD_ID, PCWSTR> values[] = {
-		{ FID_SMALL_TEXT, InitialPrompt() },
+		{ FID_SMALL_TEXT, L"" },
 		{ FID_USERNAME, _configuration->credential.username.c_str() },
 		{ FID_PASSWORD, _configuration->credential.password.c_str() },
 		{ FID_PROVIDER_LABEL, UiText(UiTextId::ProviderLabel) }
@@ -362,6 +362,11 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 			{
 				return !query || query->QueryContinue() == S_OK;
 			});
+			if (selectionStatus == FIDO_ERR_KEEPALIVE_CANCEL)
+			{
+				FullReset();
+				return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+			}
 			if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 			if (selectionStatus != FIDO_OK)
 			{
@@ -398,8 +403,16 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 	std::string pin = Convert::ToString(_configuration->credential.fidoPin);
 	ClearPin();
 	FIDOSignResponse assertion;
-	const int fidoStatus = _devices[*_selectedDevice].Sign(_challenge->request, _challenge->origin, pin, assertion);
+	const int fidoStatus = _devices[*_selectedDevice].Sign(_challenge->request, _challenge->origin, pin, assertion, [query]()
+	{
+		return !query || query->QueryContinue() == S_OK;
+	});
 	if (!pin.empty()) SecureZeroMemory(pin.data(), pin.size());
+	if (fidoStatus == FIDO_ERR_KEEPALIVE_CANCEL)
+	{
+		FullReset();
+		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+	}
 	if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	if (fidoStatus != FIDO_OK)
 	{
@@ -564,6 +577,6 @@ HRESULT CCredential::FullReset()
 	}
 	_sid.clear();
 	SetMode(Mode::USERNAME_PASSWORD);
-	SetStatus(InitialPrompt(), nullptr);
+	SetStatus(L"", nullptr);
 	return S_OK;
 }

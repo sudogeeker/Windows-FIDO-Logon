@@ -8,6 +8,7 @@ vcpkg_from_github(
         dependencies.diff
         flags.diff
         local-only-windows.diff
+        cancellable-io.diff
 )
 
 vcpkg_find_acquire_program(PKGCONFIG)

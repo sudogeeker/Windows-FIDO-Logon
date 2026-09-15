@@ -189,6 +189,8 @@ namespace
 	};
 }
 
+void TestFidoCancellation();
+
 int main()
 {
 	try
@@ -246,6 +248,7 @@ int main()
 		record.signCount = 10;
 		Require(!localfido::FidoVerifier::VerifyAssertion(record, fixture.assertionChallenge, fixture.rpId, fixture.origin, fixture.Assertion(0x05, 9), counter, error), "counter rollback accepted");
 		Require(!localfido::FidoVerifier::VerifyAssertion(record, fixture.assertionChallenge, fixture.rpId, fixture.origin, fixture.Assertion(0x05, 0), counter, error), "counter reset to zero accepted");
+		TestFidoCancellation();
 		std::cout << "FidoVerifierTests passed\n";
 		return 0;
 	}

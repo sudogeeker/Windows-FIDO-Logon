@@ -96,8 +96,8 @@ namespace
 		CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE interactive;
 		Require(SUCCEEDED(credential.GetFieldState(FID_SMALL_TEXT, &state, &interactive)), "field state read failed");
 		Require(state == CPFS_DISPLAY_IN_SELECTED_TILE &&
-			FieldText(credential, FID_SMALL_TEXT) == UiText(UiTextId::SelectUserAndPasswordPrompt),
-			"tile does not start with the localized prompt");
+			FieldText(credential, FID_SMALL_TEXT).empty(),
+			"tile shows an initial input prompt");
 		Require(events.smallText.empty(), "tile received an unexpected initial status message");
 	}
 
@@ -183,6 +183,7 @@ namespace
 			Require(SUCCEEDED((credential.*reset)()), "reset callback failed");
 			checkPinCleared();
 			Require(events.visiblePassword.empty(), "LogonUI retained password after reset");
+			CheckInitialTile(credential, events);
 		}
 		enterPin();
 		credential.SetStringValue(FID_PASSWORD, L"secret");

@@ -23,7 +23,7 @@ public:
 	FIDODevice() = default;
 
 	int Sign(const FIDOSignRequest& request, const std::string& origin, const std::string& pin,
-		FIDOSignResponse& response) const;
+		FIDOSignResponse& response, const std::function<bool()>& shouldContinue = {}) const;
 	std::optional<FIDORegistrationResponse> Register(const FIDORegistrationRequest& request,
 		const std::string& origin, const std::string& pin);
 	void SetPin(const std::string& newPin, const std::string& oldPin = "");

@@ -1,0 +1,50 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Full Debug build + tests (build.ps1)",
+      "type": "shell",
+      "command": "powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/build.ps1",
+        "-Configuration",
+        "Debug",
+        "-SkipMsi"
+      ],
+      "problemMatcher": "$msCompile",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "Build Debug x64 (MSBuild)",
+      "type": "shell",
+      "command": "msbuild",
+      "args": [
+        "${workspaceFolder}/WindowsFidoLogon.sln",
+        "/m",
+        "/p:Configuration=Debug",
+        "/p:Platform=x64"
+      ],
+      "problemMatcher": "$msCompile",
+      "group": "build"
+    },
+    {
+      "label": "Build Release x64 (MSBuild)",
+      "type": "shell",
+      "command": "msbuild",
+      "args": [
+        "${workspaceFolder}/WindowsFidoLogon.sln",
+        "/m",
+        "/p:Configuration=Release",
+        "/p:Platform=x64"
+      ],
+      "problemMatcher": "$msCompile"
+    }
+  ]
+}

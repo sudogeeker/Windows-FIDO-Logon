@@ -1,0 +1,95 @@
+diff --git a/src/fido.h b/src/fido.h
+--- a/src/fido.h
++++ b/src/fido.h
+@@ -194,6 +194,9 @@
+ #ifdef _FIDO_SIGSET_DEFINED
+ int fido_dev_set_sigmask(fido_dev_t *, const fido_sigset_t *);
+ #endif
++/* Windows FIDO Logon extension: called on the operation thread; nonzero cancels.
++ * The callback must not re-enter libfido2. NULL disables polling. */
++void fido_dev_set_cancel_callback(fido_dev_t *, int (*)(void *), void *);
+ int fido_dev_cancel(fido_dev_t *);
+ int fido_dev_close(fido_dev_t *);
+ int fido_dev_get_assert(fido_dev_t *, fido_assert_t *, const char *);
+diff --git a/src/fido/types.h b/src/fido/types.h
+--- a/src/fido/types.h
++++ b/src/fido/types.h
+@@ -345,6 +345,8 @@
+ 	uint64_t	      maxmsgsize; /* max message size */
+ 	int		      timeout_ms; /* read timeout in ms */
+ 	fido_blob_t	      puat;       /* client-controlled PUAT */
++	int                 (*cancel_callback)(void *); /* WFL cancellation */
++	void                 *cancel_context;
+ } fido_dev_t;
+ 
+ #else
+diff --git a/src/dev.c b/src/dev.c
+--- a/src/dev.c
++++ b/src/dev.c
+@@ -347,6 +347,13 @@
+ 	return (FIDO_ERR_INVALID_ARGUMENT);
+ }
+ 
++void
++fido_dev_set_cancel_callback(fido_dev_t *dev, int (*callback)(void *), void *context)
++{
++	dev->cancel_callback = callback;
++	dev->cancel_context = context;
++}
++
+ int
+ fido_dev_cancel(fido_dev_t *dev)
+ {
+diff --git a/src/io.c b/src/io.c
+--- a/src/io.c
++++ b/src/io.c
+@@ -188,11 +188,31 @@
+ 	if (fido_time_now(&ts) != 0)
+ 		return (-1);
+ 
+-	if (d->rx_len > sizeof(*fp) || (n = d->io.read(d->io_handle,
+-	    (unsigned char *)fp, d->rx_len, *ms)) < 0 || (size_t)n != d->rx_len)
+-		return (-1);
+-
+-	return (fido_time_delta(&ts, ms));
++	if (d->rx_len > sizeof(*fp))
++		return (-1);
++
++	/* WFL: keep a single request pending while checking cancellation, even
++	 * when the authenticator sends no keepalive packets. */
++	for (;;) {
++		int wait_ms = *ms;
++		if (d->cancel_callback != NULL) {
++			if (d->cancel_callback(d->cancel_context))
++				return (-1);
++			if (wait_ms < 0 || wait_ms > 100)
++				wait_ms = 100;
++		}
++		n = d->io.read(d->io_handle, (unsigned char *)fp,
++		    d->rx_len, wait_ms);
++		if (fido_time_delta(&ts, ms) != 0)
++			return (-1);
++		if (d->cancel_callback != NULL &&
++		    d->cancel_callback(d->cancel_context))
++			return (-1);
++		if (n != 0 || d->cancel_callback == NULL || *ms == 0)
++			return (n >= 0 && (size_t)n == d->rx_len ? 0 : -1);
++		if (fido_time_now(&ts) != 0)
++			return (-1);
++	}
+ }
+ 
+ static int
+diff --git a/src/hid_win.c b/src/hid_win.c
+--- a/src/hid_win.c
++++ b/src/hid_win.c
+@@ -456,6 +456,9 @@
+ 			if (CancelIoEx(ctx->dev, &ctx->overlap) == 0)
+ 				fido_log_debug("%s CancelIoEx: 0x%lx",
+ 				    __func__, (u_long)GetLastError());
++			/* WFL: drain the cancelled read before freeing its buffer/event. */
++			DWORD transferred;
++			GetOverlappedResult(ctx->dev, &ctx->overlap, &transferred, TRUE);
+ 		}
+ 		CloseHandle(ctx->overlap.hEvent);
+ 	}

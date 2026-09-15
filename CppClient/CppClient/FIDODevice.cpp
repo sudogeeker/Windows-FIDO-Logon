@@ -178,6 +178,11 @@ int FIDODevice::SelectByTouch(const std::vector<FIDODevice>& devices, size_t& se
 		for (auto& candidate : candidates)
 		{
 			if (!candidate.pending) continue;
+			if (shouldContinue && !shouldContinue())
+			{
+				cancelPending();
+				return FIDO_ERR_KEEPALIVE_CANCEL;
+			}
 			int touched = 0;
 			const int status = fido_dev_get_touch_status(candidate.device.get(), &touched, kTouchStatusWaitMs);
 			if (status != FIDO_OK)
@@ -231,9 +236,10 @@ int FIDODevice::ReadCapabilities()
 }
 
 int FIDODevice::Sign(const FIDOSignRequest& request, const std::string& origin, const std::string& pin,
-	FIDOSignResponse& response) const
+	FIDOSignResponse& response, const std::function<bool()>& shouldContinue) const
 {
 	response = {};
+	if (shouldContinue && !shouldContinue()) return FIDO_ERR_KEEPALIVE_CANCEL;
 	if (!_isFido2 || !_supportsEs256 || request.allowCredentials.empty()) return FIDO_ERR_INVALID_ARGUMENT;
 	int status = FIDO_OK;
 	auto device = Open(_path, status);
@@ -252,7 +258,27 @@ int FIDODevice::Sign(const FIDOSignRequest& request, const std::string& origin, 
 		(status = fido_assert_set_up(assertion.get(), FIDO_OPT_TRUE)) != FIDO_OK ||
 		(status = fido_assert_set_uv(assertion.get(), FIDO_OPT_TRUE)) != FIDO_OK ||
 		(status = fido_dev_set_timeout(device.get(), kCeremonyTimeoutMs)) != FIDO_OK) return status;
+	struct Cancellation
+	{
+		const std::function<bool()>& shouldContinue;
+		bool cancelled = false;
+	} cancellation{ shouldContinue };
+	if (shouldContinue)
+		fido_dev_set_cancel_callback(device.get(), [](void* context) -> int
+		{
+			auto& state = *static_cast<Cancellation*>(context);
+			state.cancelled = state.cancelled || !state.shouldContinue();
+			return state.cancelled ? 1 : 0;
+		}, &cancellation);
 	status = fido_dev_get_assert(device.get(), assertion.get(), pin.empty() ? nullptr : pin.c_str());
+	fido_dev_set_cancel_callback(device.get(), nullptr, nullptr);
+	if (cancellation.cancelled || (shouldContinue && !shouldContinue()))
+	{
+		// The blocking read has unwound. Cancel on the same device/thread, then
+		// close it without waiting for the key to acknowledge or be touched.
+		fido_dev_cancel(device.get());
+		return FIDO_ERR_KEEPALIVE_CANCEL;
+	}
 	if (status != FIDO_OK) return status;
 	response.clientdata = Convert::Base64URLEncode(reinterpret_cast<const unsigned char*>(clientData.data()), clientData.size());
 	for (size_t index = 0; index < fido_assert_count(assertion.get()); ++index)

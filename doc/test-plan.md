@@ -15,7 +15,7 @@ Do not enable enforcement in production until all applicable items pass on the e
 
 - Cover zero, one, two, and three credentials; same-device duplicate creation; enable with zero (rejected) and one (warning plus confirmation); wrong and correct Windows passwords for both enable and disable; deletion at the one-key floor; account rename; account deletion; and Broker failure.
 - On Windows 10 and Windows 11 x64, test Logon, Unlock, Safe Mode, local-account selection, first-submit transition to PIN, wrong-password retry, password expiry/change, wrong and locked PIN, cancel, key unplug/replug, and touch selection among multiple devices.
-- In both English and Chinese, confirm the small-text area starts with M18 for a named user or M02 for "Other user", then each Connect status replaces its prior content without becoming a persistent subtitle. Confirm LogonUI never displays a device-name selector. With multiple keys attached, touch each key in turn and verify only the touched key is subsequently asked for PIN or an assertion; cancelling or timing out must cancel every pending touch request. Wrong-password status must show only the localized password-verification failure in the error area; lockout/disabled-account failures must not be described as a wrong password. Enter a wrong Windows password with a valid key PIN, retry with the correct password, and confirm PIN entry is empty and required again. Also verify no PIN remains after wrong PIN, touch timeout, cancellation, or switching users.
+- In both English and Chinese, confirm the small-text area is empty initially and after reset for both a named user and "Other user", and the password placeholder is "Password" in English or "密码" in Chinese. Each Connect status must replace its prior content without becoming a persistent subtitle; submitting missing credentials still shows M18 or M02. Confirm LogonUI never displays a device-name selector. With multiple keys attached, touch each key in turn and verify only the touched key is subsequently asked for PIN or an assertion; cancelling or timing out must cancel every pending touch request. Wrong-password status must show only the localized password-verification failure in the error area; lockout/disabled-account failures must not be described as a wrong password. Enter a wrong Windows password with a valid key PIN, retry with the correct password, and confirm PIN entry is empty and required again. Also verify no PIN remains after wrong PIN, touch timeout, cancellation, or switching users.
 - With two different vendor/model USB FIDO2 keys, complete: register both, enable MFA, log in with either, add a third using the remaining key, remove a lost key, restart, and unlock.
 
 ## Installer
@@ -43,3 +43,18 @@ Run on isolated Windows 10 and Windows 11 x64 machines, in both English and Simp
 
 - Passed: `build.ps1 -Configuration Release -SkipDependencies -SkipMsi` completed the Release x64 build, `FidoVerifierTests`, `BrokerProtocolTests`, `ManagerUiTests`, `CredentialUiTests`, security contracts, and runtime import/hardening checks using the existing pinned static dependencies. MSI packaging was not requested or run.
 - Not executed in this workspace: the Windows 10/11 secure-desktop acceptance matrix, avatar-policy visual comparisons, physical USB-key login/unlock/expiry scenarios, and Safe Mode. These remain manual acceptance items; no provider was installed and no login policy was changed.
+
+### Cancel while waiting for key touch
+
+- With one USB key, submit the PIN (or start built-in UV), leave the key untouched,
+  and click Cancel. The spinner must stop promptly without touching/unplugging
+  the key; password/PIN fields and the pending MFA state must be cleared.
+- Repeat with several keys during selection and after selecting a key, including
+  Cancel at the same moment as touch. A cancelled attempt must never log in.
+- After cancellation, touch the key and confirm that the old attempt cannot
+  resume; enter credentials again and verify that a fresh attempt can succeed.
+- Repeat during both login and unlock. Also verify normal touch, wrong PIN,
+  unplug/replug, and the full no-touch timeout without clicking Cancel.
+- Automated coverage: `FidoVerifierTests` includes `FidoCancellationTests.cpp`,
+  which uses the actual patched libfido2 assertion loop with simulated HID I/O.
+  This does not replace physical-key testing on the Windows secure desktop.
