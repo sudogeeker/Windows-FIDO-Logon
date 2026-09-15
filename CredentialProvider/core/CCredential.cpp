@@ -167,7 +167,8 @@ HRESULT CCredential::GetStringValue(DWORD field, PWSTR* value)
 HRESULT CCredential::GetBitmapValue(DWORD field, HBITMAP* bitmap)
 {
 	if (field != FID_LOGO || !bitmap) return E_INVALIDARG;
-	*bitmap = static_cast<HBITMAP>(LoadImageW(HINST_THISDLL, MAKEINTRESOURCEW(IDB_TILE_IMAGE), IMAGE_BITMAP, 72, 72, LR_DEFAULTCOLOR));
+	// The sign-in option uses its own white-backed image, rendered at native size.
+	*bitmap = static_cast<HBITMAP>(LoadImageW(HINST_THISDLL, MAKEINTRESOURCEW(IDB_TILE_IMAGE), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
 	return *bitmap ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
 

@@ -107,6 +107,24 @@ namespace
 		Require(window != nullptr, "test window creation failed");
 		MSG initial{};
 		PeekMessageW(&initial, window, WM_INITIAL_REFRESH, WM_INITIAL_REFRESH, PM_REMOVE);
+		for (UINT dpi : { 96u, 120u, 144u, 168u, 192u, 240u, 288u, 384u })
+		{
+			UpdateWindowIcons(app, dpi);
+			for (int type : { ICON_BIG, ICON_SMALL })
+			{
+				const auto icon = reinterpret_cast<HICON>(SendMessageW(window, WM_GETICON, type, 0));
+				ICONINFO iconInfo{};
+				Require(icon && GetIconInfo(icon, &iconInfo), "window icon missing after DPI change");
+				BITMAP bitmap{};
+				const bool matches = GetObjectW(iconInfo.hbmColor, sizeof(bitmap), &bitmap) &&
+					bitmap.bmWidth == GetSystemMetricsForDpi(type == ICON_SMALL ? SM_CXSMICON : SM_CXICON, dpi) &&
+					bitmap.bmBitsPixel == 32;
+				DeleteObject(iconInfo.hbmColor);
+				DeleteObject(iconInfo.hbmMask);
+				Require(matches, "window icon has wrong DPI size or bit depth");
+			}
+		}
+		UpdateWindowIcons(app, DpiFor(window));
 		app.statusLoaded = true;
 		SetBusy(app, false);
 		Require(!IsWindowEnabled(app.enableButton) && !IsWindowEnabled(app.disableButton), "invalid policy actions enabled");

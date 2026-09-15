@@ -124,6 +124,10 @@ namespace
 		BITMAP info{};
 		Require(firstBitmap != secondBitmap && GetObjectW(firstBitmap, sizeof(info), &info) &&
 			info.bmWidth == 72 && info.bmHeight == 72, "logo has wrong dimensions or shared ownership");
+		Require(info.bmBitsPixel == 24 && info.bmBits, "sign-in option must use its opaque bitmap");
+		const auto corner = static_cast<const BYTE*>(info.bmBits);
+		Require(corner[0] == 255 && corner[1] == 255 && corner[2] == 255,
+			"sign-in option lost its white background");
 		DeleteObject(firstBitmap);
 		DeleteObject(secondBitmap);
 

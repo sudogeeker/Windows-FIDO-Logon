@@ -300,11 +300,34 @@ namespace
 		localfido::AccountStatus status;
 		HFONT uiFont = nullptr;
 		HFONT titleFont = nullptr;
+		HICON largeIcon = nullptr;
+		HICON smallIcon = nullptr;
 		bool busy = false;
 		bool statusLoaded = false;
 		bool closePending = false;
 		std::thread worker;
 	};
+
+	void UpdateWindowIcons(AppState& app, UINT dpi)
+	{
+		const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(app.window, GWLP_HINSTANCE));
+		const std::pair<WPARAM, HICON*> targets[] = {
+			{ ICON_BIG, &app.largeIcon }, { ICON_SMALL, &app.smallIcon }
+		};
+		for (const auto& target : targets)
+		{
+			const bool small = target.first == ICON_SMALL;
+			const int width = GetSystemMetricsForDpi(small ? SM_CXSMICON : SM_CXICON, dpi);
+			const int height = GetSystemMetricsForDpi(small ? SM_CYSMICON : SM_CYICON, dpi);
+			// Load the matching ICO frame on each monitor instead of scaling a 32px HICON.
+			const auto icon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP_ICON),
+				IMAGE_ICON, width, height, LR_DEFAULTCOLOR));
+			if (!icon) continue;
+			SendMessageW(app.window, WM_SETICON, target.first, reinterpret_cast<LPARAM>(icon));
+			if (*target.second) DestroyIcon(*target.second);
+			*target.second = icon;
+		}
+	}
 
 	struct Operation
 	{
@@ -653,6 +676,7 @@ namespace
 			app->refreshButton = CreateWindowW(L"BUTTON", L"Refresh", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_NOTIFY, 0, 0, 0, 0, window, ControlId(IDC_REFRESH), nullptr, nullptr);
 			app->progress = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS, 0, 0, 0, 0, window, nullptr, nullptr, nullptr);
 			ApplyWindowFonts(*app);
+			UpdateWindowIcons(*app, DpiFor(window));
 			RECT client{};
 			GetClientRect(window, &client);
 			LayoutMainWindow(*app, client.right, client.bottom);
@@ -676,6 +700,7 @@ namespace
 		}
 		case WM_DPICHANGED:
 		{
+			UpdateWindowIcons(*app, HIWORD(wParam));
 			const auto suggested = reinterpret_cast<const RECT*>(lParam);
 			SetWindowPos(window, nullptr, suggested->left, suggested->top,
 				suggested->right - suggested->left, suggested->bottom - suggested->top,
@@ -730,6 +755,9 @@ namespace
 		case WM_DESTROY:
 			if (app->uiFont) DeleteObject(app->uiFont);
 			if (app->titleFont) DeleteObject(app->titleFont);
+			if (app->largeIcon) DestroyIcon(app->largeIcon);
+			if (app->smallIcon) DestroyIcon(app->smallIcon);
+			app->largeIcon = app->smallIcon = nullptr;
 			PostQuitMessage(0); return 0;
 		case WM_COMMAND:
 			if (LOWORD(wParam) == IDC_KEYS && HIWORD(wParam) == LBN_SELCHANGE)
@@ -769,7 +797,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
 	cls.hInstance = instance;
 	cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 	cls.hbrBackground = nullptr;
-	cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
 	cls.lpszClassName = L"WindowsFidoLogonManager";
 	if (!RegisterClassW(&cls)) return 1;
 	HWND window = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_CONTROLPARENT, cls.lpszClassName, L"Windows FIDO Logon",

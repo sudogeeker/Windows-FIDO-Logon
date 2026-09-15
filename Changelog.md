@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.5
+
+- Regenerate logo assets from key.svg with transparent backgrounds and 17 icon sizes; keep the LogonUI sign-in option on a white background and render it at its native size.
+- Load separate Manager window icons for the current monitor DPI and refresh them when moving between monitors.
+- Add a 1024-pixel transparent logo export, reproducible asset-generation instructions, and icon regression checks.
+
 ## 1.0.3
 
 - Authorize all security-key enrollment with the current local account password only; remove existing-key authorization and the additional post-registration assertion.
