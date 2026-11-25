@@ -12,11 +12,11 @@ namespace localfido
 	class LocalCredentialStore
 	{
 	public:
-		LocalCredentialStore();
+		explicit LocalCredentialStore(std::wstring path = DefaultStorePath());
 
 		bool Load(Vault& vault, DWORD* error = nullptr);
 		bool Save(const Vault& vault, DWORD* error = nullptr);
-		bool LoadOrCreate(Vault& vault, DWORD* error = nullptr);
+		DWORD InitializeForInstall();
 
 		std::optional<AccountRecord> FindAccount(const std::wstring& sid, DWORD* error = nullptr);
 		bool UpsertAccount(const AccountRecord& account, DWORD* error = nullptr);
@@ -30,8 +30,9 @@ namespace localfido
 
 	private:
 		bool SynchronizeEnforcedRegistry(const Vault& vault, DWORD* error);
+		bool ReadVault(Vault& vault, DWORD* error);
 		bool ReadProtectedFile(const std::wstring& path, std::string& plaintext, DWORD* error);
-		bool WriteProtectedFile(const std::wstring& path, const std::string& plaintext, DWORD* error);
+		bool WriteProtectedFile(const std::wstring& path, const std::string& plaintext, DWORD disposition, DWORD* error);
 		bool EnsureStoreDirectory(DWORD* error);
 
 		std::wstring _path;

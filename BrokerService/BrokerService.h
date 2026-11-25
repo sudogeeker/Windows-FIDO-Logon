@@ -8,12 +8,13 @@
 #include <mutex>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <string_view>
 
 class BrokerService
 {
 public:
-	void Run(HANDLE stopEvent);
-	bool ProcessRequest(HANDLE pipe, const std::string& request, std::string& response);
+	DWORD Run(HANDLE stopEvent);
+	bool ProcessRequest(HANDLE pipe, std::string_view request, std::string& response);
 
 private:
 	enum class SessionKind { Authentication, Registration, RemovalAuthorization };

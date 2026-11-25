@@ -36,7 +36,10 @@
     </Condition>
     <CustomAction Id="BlockMfaEnabledMaintenance"
                   Error="MFA is enabled. Disable MFA in Windows FIDO Logon Manager before installing, updating, or uninstalling." />
+    <CustomAction Id="InitializeVault" FileKey="BrokerExe" ExeCommand="--initialize-vault"
+                  Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
+      <Custom Action="InitializeVault" Before="StartServices">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
       <Custom Action="BlockMfaEnabledMaintenance" Before="InstallValidate">
         MFAFILTERENABLED = &quot;#1&quot;
       </Custom>

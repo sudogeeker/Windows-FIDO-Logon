@@ -9,7 +9,9 @@ Do not enable enforcement in production until all applicable items pass on the e
 - Build and run `CredentialUiTests` for V2 COM identity/SID binding, native user-array lifecycle and account options, failed/empty enumeration, stale credential rejection, cross-user secret/mode isolation, SID mismatch rejection before Broker I/O, localized prompts, 72×72 embedded logo ownership, Windows error classification, submit-arrow notifications, and secret clearing after cancellation/deselection/reset. These tests require a local Windows account but perform no sign-in or policy writes.
 - Run `powershell -ExecutionPolicy Bypass -File tests\security-contract.ps1`.
 - Inspect every shipped binary with `dumpbin /imports`; fail if WinHTTP, WinINet, HTTPAPI, URLMon, or a telemetry/update library appears.
-- Run the Broker IPC harness as standard user, another user, administrator, and LocalSystem. Cover SID spoofing, other-SID writes, replay, timeout, oversized/malformed messages, concurrent writes, DPAPI failure, and backup recovery.
+- Run the Broker IPC harness as standard user, another user, administrator, and LocalSystem. Cover SID spoofing, other-SID writes, replay, timeout, oversized/malformed messages, concurrent writes, and DPAPI failure.
+- In a disposable Windows VM, verify fresh MSI installation provisions the primary before service startup. Repair and upgrade must preserve its RP ID. With a backup from before enforcement or key removal, confirm a missing, corrupt or unreadable primary blocks Broker requests across a restart without changing the registry policy or accepting the old key. Removing both files must not initialize a new vault.
+- For local logon and unlock, test a missing, unreadable, mistyped or out-of-range `enable_filter` value: only the FIDO provider may remain, and any prior denial from another filter must stay in effect. A valid DWORD zero restores normal provider selection. CredUI and RDP filtering must remain unchanged.
 
 ## Policy and hardware
 

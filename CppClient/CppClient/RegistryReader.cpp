@@ -22,6 +22,16 @@ namespace
 
 RegistryReader::RegistryReader(const std::wstring& pathToKey) noexcept : path(pathToKey) {}
 
+std::optional<bool> RegistryReader::FilterEnabled() noexcept
+{
+	DWORD value = 0;
+	DWORD size = sizeof(value);
+	const LONG status = RegGetValueW(HKEY_LOCAL_MACHINE, CONFIG_REGISTRY_PATH, L"enable_filter",
+		RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &value, &size);
+	if (status != ERROR_SUCCESS || size != sizeof(value) || value > 1) return std::nullopt;
+	return value == 1;
+}
+
 std::wstring RegistryReader::GetWString(std::wstring name) noexcept
 {
 	ScopedHKEY key;

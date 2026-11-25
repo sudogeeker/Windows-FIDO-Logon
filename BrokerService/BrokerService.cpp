@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <iomanip>
 #include <iterator>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
@@ -30,6 +31,15 @@ namespace
 	constexpr size_t kMaximumSessions = 256;
 	constexpr size_t kMaximumSessionsPerCaller = 32;
 	constexpr DWORD kPipeIoTimeoutMs = 5000;
+
+	struct ClearPipeRequest
+	{
+		void operator()(char* buffer) const noexcept
+		{
+			SecureZeroMemory(buffer, localfido::kMaxBrokerMessageBytes);
+			delete[] buffer;
+		}
+	};
 
 	std::string RandomId(size_t bytes)
 	{
@@ -243,13 +253,13 @@ namespace
 	}
 }
 
-void BrokerService::Run(HANDLE stopEvent)
+DWORD BrokerService::Run(HANDLE stopEvent)
 {
 	DWORD startupError = ERROR_SUCCESS;
-	if (!_store.RefreshLocalAccounts(&startupError)) return;
+	if (!_store.RefreshLocalAccounts(&startupError)) return startupError;
 	PSECURITY_DESCRIPTOR descriptor = nullptr;
 	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-		L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", SDDL_REVISION_1, &descriptor, nullptr)) return;
+		L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", SDDL_REVISION_1, &descriptor, nullptr)) return GetLastError();
 	SECURITY_ATTRIBUTES attributes{ sizeof(attributes), descriptor, FALSE };
 	HANDLE pipe = CreateNamedPipeW(
 		localfido::kBrokerPipeName,
@@ -262,21 +272,21 @@ void BrokerService::Run(HANDLE stopEvent)
 		&attributes);
 	if (pipe == INVALID_HANDLE_VALUE)
 	{
+		const DWORD error = GetLastError();
 		LocalFree(descriptor);
-		return;
+		return error;
 	}
 	while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT)
 	{
 		if (ConnectWithStop(pipe, stopEvent))
 		{
-			std::vector<char> buffer(localfido::kMaxBrokerMessageBytes);
+			std::unique_ptr<char[], ClearPipeRequest> buffer(new char[localfido::kMaxBrokerMessageBytes]);
 			DWORD read = 0;
-			if (ReadWithDeadline(pipe, stopEvent, buffer.data(), static_cast<DWORD>(buffer.size()), read) && read > 0)
+			if (ReadWithDeadline(pipe, stopEvent, buffer.get(), localfido::kMaxBrokerMessageBytes, read) && read > 0)
 			{
 				std::string response;
-				std::string request(buffer.data(), read);
-				ProcessRequest(pipe, request, response);
-				SecureZeroMemory(request.data(), request.size());
+				ProcessRequest(pipe, { buffer.get(), read }, response);
+				buffer.reset();
 				if (response.size() > localfido::kMaxBrokerMessageBytes)
 					response = R"({"ok":false,"error":"Broker response is too large"})";
 				if (WriteWithDeadline(pipe, stopEvent, response.data(), static_cast<DWORD>(response.size())))
@@ -293,6 +303,7 @@ void BrokerService::Run(HANDLE stopEvent)
 	}
 	CloseHandle(pipe);
 	LocalFree(descriptor);
+	return ERROR_SUCCESS;
 }
 
 bool BrokerService::GetCaller(HANDLE pipe, Caller& caller, std::string& error)
@@ -315,14 +326,15 @@ bool BrokerService::GetCaller(HANDLE pipe, Caller& caller, std::string& error)
 	return found;
 }
 
-bool BrokerService::ProcessRequest(HANDLE pipe, const std::string& input, std::string& output)
+bool BrokerService::ProcessRequest(HANDLE pipe, std::string_view input, std::string& output)
 {
 	json response = { {"ok", false} };
 	json request;
 	try
 	{
 		if (input.empty() || input.size() > localfido::kMaxBrokerMessageBytes) throw std::runtime_error("invalid request size");
-		request = json::parse(input);
+		request = json::parse(input.begin(), input.end(), nullptr, false);
+		if (request.is_discarded()) throw std::runtime_error("invalid request JSON");
 		if (request.value("version", 0u) != localfido::kBrokerProtocolVersion) throw std::runtime_error("unsupported Broker protocol version");
 		Caller caller;
 		std::string error;
@@ -435,15 +447,16 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 
 	localfido::Vault vault;
 	DWORD storeError = ERROR_SUCCESS;
-	if (!_store.LoadOrCreate(vault, &storeError)) throw std::runtime_error("credential vault unavailable");
+	if (!_store.Load(vault, &storeError)) throw std::runtime_error("credential vault unavailable");
 	const std::string origin = "https://" + vault.rpId;
 
 	if (operation == "begin_auth")
 	{
 		const std::wstring sid = Convert::ToWString(request.at("sid").get<std::string>());
 		if (!caller.isSystem && !IsSameSid(caller.sid, sid)) throw std::runtime_error("access denied");
-		auto account = _store.FindAccount(sid);
-		if (!account || !account->enforced)
+		const auto account = std::find_if(vault.accounts.begin(), vault.accounts.end(),
+			[&](const localfido::AccountRecord& item) { return IsSameSid(item.sid, sid); });
+		if (account == vault.accounts.end() || !account->enforced)
 		{
 			if (localfido::LocalCredentialStore::IsSidEnforced(sid))
 				throw std::runtime_error("MFA policy state is inconsistent; authentication is blocked");
@@ -542,7 +555,7 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 			request.at("attestationObject").get<std::string>(), request.at("clientDataJson").get<std::string>(), registration, error))
 			throw std::runtime_error(error);
 		localfido::Vault current;
-		if (!_store.LoadOrCreate(current)) throw std::runtime_error("credential vault unavailable");
+		if (!_store.Load(current)) throw std::runtime_error("credential vault unavailable");
 		for (const auto& account : current.accounts)
 			for (const auto& credential : account.credentials)
 				if (credential.credentialId == registration.credentialId) throw std::runtime_error("credential is already registered");

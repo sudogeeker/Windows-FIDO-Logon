@@ -448,63 +448,29 @@ HRESULT RetrieveNegotiateAuthPackage(__out ULONG* pulAuthPackage)
 // pwzToProtect must not be NULL or the empty string.
 //
 static HRESULT _ProtectAndCopyString(
-	__in PCWSTR pwzToProtect,
+	__in PWSTR pwzToProtect,
+	__in DWORD cchPassword,
 	__deref_out PWSTR* ppwzProtected
 )
 {
 	*ppwzProtected = nullptr;
-
-	// pwzToProtect is const, but CredProtect takes a non-const string.
-	// So, make a copy that we know isn't const.
-	PWSTR pwzToProtectCopy;
-	HRESULT hr = SHStrDupW(pwzToProtect, &pwzToProtectCopy);
-	if (SUCCEEDED(hr))
+	DWORD cchProtected = 0;
+	if (CredProtectW(FALSE, pwzToProtect, cchPassword, nullptr, &cchProtected, nullptr))
+		return E_UNEXPECTED;
+	DWORD error = GetLastError();
+	if (error != ERROR_INSUFFICIENT_BUFFER) return HRESULT_FROM_WIN32(error);
+	const size_t bufferBytes = static_cast<size_t>(cchProtected) * sizeof(WCHAR);
+	PWSTR protectedPassword = static_cast<PWSTR>(CoTaskMemAlloc(bufferBytes));
+	if (!protectedPassword) return E_OUTOFMEMORY;
+	if (!CredProtectW(FALSE, pwzToProtect, cchPassword, protectedPassword, &cchProtected, nullptr))
 	{
-		// The first call to CredProtect determines the length of the encrypted string.
-		// Because we pass a NULL output buffer, we expect the call to fail.
-		//
-		// Note that the third parameter to CredProtect, the number of characters of pwzToProtectCopy
-		// to encrypt, must include the NULL terminator!
-		DWORD cchProtected = 0;
-		if (!CredProtectW(FALSE, pwzToProtectCopy, (DWORD)wcslen(pwzToProtectCopy) + 1, NULL, &cchProtected, NULL))
-		{
-			DWORD dwErr = GetLastError();
-
-			if ((ERROR_INSUFFICIENT_BUFFER == dwErr) && (0 < cchProtected))
-			{
-				// Allocate a buffer long enough for the encrypted string.
-				PWSTR pwzProtected = (PWSTR)CoTaskMemAlloc(cchProtected * sizeof(WCHAR));
-				if (pwzProtected)
-				{
-					// The second call to CredProtect actually encrypts the string.
-					if (CredProtectW(FALSE, pwzToProtectCopy, (DWORD)wcslen(pwzToProtectCopy) + 1, pwzProtected, &cchProtected, NULL))
-					{
-						*ppwzProtected = pwzProtected;
-						hr = S_OK;
-					}
-					else
-					{
-						CoTaskMemFree(pwzProtected);
-
-						dwErr = GetLastError();
-						hr = HRESULT_FROM_WIN32(dwErr);
-					}
-				}
-				else
-				{
-					hr = E_OUTOFMEMORY;
-				}
-			}
-			else
-			{
-				hr = HRESULT_FROM_WIN32(dwErr);
-			}
-		}
-
-		CoTaskMemFree(pwzToProtectCopy);
+		error = GetLastError();
+		SecureZeroMemory(protectedPassword, bufferBytes);
+		CoTaskMemFree(protectedPassword);
+		return HRESULT_FROM_WIN32(error);
 	}
-
-	return hr;
+	*ppwzProtected = protectedPassword;
+	return S_OK;
 }
 
 //
@@ -520,52 +486,22 @@ HRESULT ProtectIfNecessaryAndCopyPassword(
 {
 	*ppwzProtectedPassword = nullptr;
 
-	HRESULT hr = E_FAIL;
+	if (!pwzPassword || !*pwzPassword || cpus == CPUS_CREDUI)
+		return SHStrDupW(pwzPassword ? pwzPassword : L"", ppwzProtectedPassword);
 
-	// ProtectAndCopyString is intended for non-empty strings only.  Empty passwords
-	// do not need to be encrypted.
-	if (pwzPassword && *pwzPassword)
-	{
-		// pwzPassword is const, but CredIsProtected takes a non-const string.
-		// So, make a copy that we know isn't const.
-		PWSTR pwzPasswordCopy;
-		hr = SHStrDupW(pwzPassword, &pwzPasswordCopy);
-		if (SUCCEEDED(hr))
-		{
-			bool bCredAlreadyEncrypted = false;
-			CRED_PROTECTION_TYPE protectionType;
-
-			// If the password is already encrypted, we should not encrypt it again.
-			// An encrypted password may be received through SetSerialization in the 
-			// CPUS_LOGON scenario during a Terminal Services connection, for instance.
-			if (CredIsProtectedW(pwzPasswordCopy, &protectionType))
-			{
-				if (CredUnprotected != protectionType)
-				{
-					bCredAlreadyEncrypted = true;
-				}
-			}
-
-			// Passwords should not be encrypted in the CPUS_CREDUI scenario.  We
-			// cannot know if our caller expects or can handle an encryped password.
-			if (CPUS_CREDUI == cpus || bCredAlreadyEncrypted)
-			{
-				hr = SHStrDupW(pwzPasswordCopy, ppwzProtectedPassword);
-			}
-			else
-			{
-				hr = _ProtectAndCopyString(pwzPasswordCopy, ppwzProtectedPassword);
-			}
-
-			SecureZeroMemory(pwzPasswordCopy, (wcslen(pwzPasswordCopy) + 1) * sizeof(WCHAR));
-			CoTaskMemFree(pwzPasswordCopy);
-		}
-	}
+	PWSTR passwordCopy = nullptr;
+	HRESULT hr = SHStrDupW(pwzPassword, &passwordCopy);
+	if (FAILED(hr)) return hr;
+	const size_t characters = wcslen(passwordCopy) + 1;
+	CRED_PROTECTION_TYPE protectionType;
+	if (CredIsProtectedW(passwordCopy, &protectionType) && protectionType != CredUnprotected)
+		*ppwzProtectedPassword = passwordCopy;
 	else
 	{
-		hr = SHStrDupW(L"", ppwzProtectedPassword);
+		hr = _ProtectAndCopyString(passwordCopy, static_cast<DWORD>(characters), ppwzProtectedPassword);
+		SecureZeroMemory(passwordCopy, characters * sizeof(WCHAR));
+		CoTaskMemFree(passwordCopy);
 	}
-
 	return hr;
 }
 

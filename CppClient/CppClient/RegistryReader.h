@@ -17,10 +17,11 @@
 **
 ** * * * * * * * * * * * * * * * * * * */
 #pragma once
+#include <optional>
 #include <string>
 #include <vector>
 
-constexpr auto CONFIG_REGISTRY_PATH = L"SOFTWARE\\WindowsFidoLogon\\";
+constexpr auto CONFIG_REGISTRY_PATH = L"SOFTWARE\\WindowsFidoLogon";
 constexpr auto ENFORCED_SIDS_REGISTRY_VALUE = L"EnforcedSids";
 constexpr auto LAST_USER_REGISTRY_PATH = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\LogonUI";
 
@@ -35,6 +36,8 @@ public:
 	std::wstring GetWString(std::wstring name) noexcept;
 
 	bool GetBool(std::wstring name) noexcept;
+
+	static std::optional<bool> FilterEnabled() noexcept;
 
 	std::vector<std::wstring> GetMultiSZ(const std::wstring& valueName) noexcept;
 };

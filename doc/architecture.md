@@ -22,7 +22,7 @@ The duplicate product heading is hidden. Named tiles focus the password field; "
 
 The Broker creates one stable RP ID per installation: `wfl-<128-bit machine id>.login.local`, with origin `https://<rp-id>`. It does not derive this value from the computer name.
 
-The vault is `%ProgramData%\Windows FIDO Logon\credentials.dat`. Its JSON payload is protected using machine-scope DPAPI. The Broker writes a protected temporary file, flushes it, keeps the last valid backup, and performs a write-through replace. File ACLs permit only SYSTEM and Administrators.
+The vault is `%ProgramData%\Windows FIDO Logon\credentials.dat`. Only a fresh MSI installation provisions an empty vault, before the Broker starts. Repairs, upgrades and runtime requests use the existing primary. Its JSON payload is protected using machine-scope DPAPI. For updates the Broker validates and backs up the current primary, flushes the protected replacement and performs a write-through rename. A failed update can roll back its own uncommitted changes. At startup and during authentication, a missing, corrupt or unreadable primary blocks Broker operations; a `.bak` may predate enforcement or key revocation and is never selected as a runtime fallback. File ACLs permit only SYSTEM and Administrators.
 
 Each credential stores the owning SID, credential ID, exact COSE public key, algorithm `-7`, AAGUID, label, creation time, and signature counter. Passwords, PINs, private keys, and challenges are not stored.
 

@@ -85,7 +85,4 @@ class CCredentialProviderFilter : public ICredentialProviderFilter
 
 	private:
 	LONG _cRef;
-
-private:
-	bool _filterEnabled = false;
 };

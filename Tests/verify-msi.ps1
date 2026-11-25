@@ -29,6 +29,7 @@ try {
         'MfaFilterEnabledSearch',
         'MFAFILTERENABLED = "#1"',
         'BlockMfaEnabledMaintenance',
+        '--initialize-vault',
         'Before="InstallValidate"',
         'Secure="yes"',
         'ARPNOREPAIR',
@@ -102,6 +103,8 @@ try {
 
     $launchGate = @($document.GetElementsByTagName('Condition') | Where-Object { $_.InnerText -match 'MFAFILTERENABLED' })
     $executeGate = @($document.GetElementsByTagName('Custom') | Where-Object { $_.Action -eq 'BlockMfaEnabledMaintenance' })
+    $initializeGate = @($document.GetElementsByTagName('Custom') | Where-Object { $_.Action -eq 'InitializeVault' })
+    if ($initializeGate.Count -ne 1) { throw 'Expected one vault initialization action.' }
     if ($launchGate.Count -ne 1 -or $executeGate.Count -ne 1) { throw 'MSI MFA guards are missing or ambiguous.' }
     # Evaluate the actual compiled conditions without running any installer action.
     $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -117,6 +120,10 @@ try {
         )
         foreach ($case in $cases) {
             foreach ($property in $case.Keys) { $session.Property($property) = $case[$property] }
+            $fresh = -not $case.Installed -and -not $case.WIX_UPGRADE_DETECTED
+            if ([int]$session.EvaluateCondition($initializeGate[0].InnerText.Trim()) -ne [int]$fresh) {
+                throw 'Vault initialization must only run on fresh installation.'
+            }
             foreach ($uiLevel in @('2', '5')) {
                 $session.Property('UILevel') = $uiLevel
                 foreach ($mfa in @('', '#0', '#1')) {

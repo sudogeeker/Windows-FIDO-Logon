@@ -42,22 +42,24 @@ namespace
 		if (!g_stopEvent) { SetState(SERVICE_STOPPED, GetLastError()); return; }
 		SetState(SERVICE_RUNNING);
 		BrokerService service;
-		service.Run(g_stopEvent);
+		const DWORD error = service.Run(g_stopEvent);
 		CloseHandle(g_stopEvent);
 		g_stopEvent = nullptr;
-		SetState(SERVICE_STOPPED);
+		SetState(SERVICE_STOPPED, error);
 	}
 }
 
 int wmain(int argc, wchar_t** argv)
 {
+	if (argc == 2 && _wcsicmp(argv[1], L"--initialize-vault") == 0)
+		return static_cast<int>(localfido::LocalCredentialStore().InitializeForInstall());
 	if (argc == 2 && _wcsicmp(argv[1], L"--console") == 0)
 	{
 		HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		BrokerService service;
-		service.Run(stop);
+		const DWORD error = service.Run(stop);
 		CloseHandle(stop);
-		return 0;
+		return static_cast<int>(error);
 	}
 	SERVICE_TABLE_ENTRYW table[] = {
 		{ const_cast<LPWSTR>(localfido::kServiceName), ServiceMain },

@@ -145,16 +145,21 @@ namespace
 	bool WriteAll(HANDLE file, const BYTE* data, DWORD size, DWORD* error)
 	{
 		DWORD written = 0;
-		if (!WriteFile(file, data, size, &written, nullptr) || written != size)
+		if (!WriteFile(file, data, size, &written, nullptr))
 		{
 			if (error) *error = GetLastError();
+			return false;
+		}
+		if (written != size)
+		{
+			if (error) *error = ERROR_WRITE_FAULT;
 			return false;
 		}
 		return true;
 	}
 }
 
-localfido::LocalCredentialStore::LocalCredentialStore() : _path(DefaultStorePath()) {}
+localfido::LocalCredentialStore::LocalCredentialStore(std::wstring path) : _path(std::move(path)) {}
 
 std::wstring localfido::LocalCredentialStore::DefaultStorePath()
 {
@@ -215,11 +220,10 @@ bool localfido::LocalCredentialStore::ReadProtectedFile(const std::wstring& path
 	}
 	std::vector<BYTE> encrypted(static_cast<size_t>(size.QuadPart));
 	DWORD read = 0;
-	const bool readOk = ReadFile(file, encrypted.data(), static_cast<DWORD>(encrypted.size()), &read, nullptr) &&
-		read == static_cast<DWORD>(encrypted.size());
-	const DWORD readError = readOk ? ERROR_SUCCESS : GetLastError();
+	const DWORD readError = !ReadFile(file, encrypted.data(), static_cast<DWORD>(encrypted.size()), &read, nullptr)
+		? GetLastError() : (read == encrypted.size() ? ERROR_SUCCESS : ERROR_HANDLE_EOF);
 	CloseHandle(file);
-	if (!readOk)
+	if (readError != ERROR_SUCCESS)
 	{
 		if (error) *error = readError;
 		return false;
@@ -238,7 +242,7 @@ bool localfido::LocalCredentialStore::ReadProtectedFile(const std::wstring& path
 	return true;
 }
 
-bool localfido::LocalCredentialStore::WriteProtectedFile(const std::wstring& path, const std::string& plaintext, DWORD* error)
+bool localfido::LocalCredentialStore::WriteProtectedFile(const std::wstring& path, const std::string& plaintext, DWORD disposition, DWORD* error)
 {
 	DATA_BLOB input{ static_cast<DWORD>(plaintext.size()), reinterpret_cast<BYTE*>(const_cast<char*>(plaintext.data())) };
 	DATA_BLOB output{};
@@ -259,12 +263,13 @@ bool localfido::LocalCredentialStore::WriteProtectedFile(const std::wstring& pat
 		return false;
 	}
 	SECURITY_ATTRIBUTES attributes{ sizeof(attributes), descriptor, FALSE };
-	HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &attributes, CREATE_ALWAYS,
+	HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &attributes, disposition,
 		FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, nullptr);
+	const DWORD openError = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
 	LocalFree(descriptor);
 	if (file == INVALID_HANDLE_VALUE)
 	{
-		if (error) *error = GetLastError();
+		if (error) *error = openError;
 		SecureZeroMemory(output.pbData, output.cbData);
 		LocalFree(output.pbData);
 		return false;
@@ -278,42 +283,34 @@ bool localfido::LocalCredentialStore::WriteProtectedFile(const std::wstring& pat
 	CloseHandle(file);
 	SecureZeroMemory(output.pbData, output.cbData);
 	LocalFree(output.pbData);
+	if (!ok && disposition == CREATE_NEW) DeleteFileW(path.c_str());
 	return ok;
 }
 
 bool localfido::LocalCredentialStore::Load(Vault& vault, DWORD* error)
 {
 	std::lock_guard<std::mutex> lock(_mutex);
-	auto loadValid = [&](const std::wstring& path, DWORD& loadError) -> bool
+	return ReadVault(vault, error);
+}
+
+bool localfido::LocalCredentialStore::ReadVault(Vault& vault, DWORD* error)
+{
+	std::string plaintext;
+	if (!ReadProtectedFile(_path, plaintext, error)) return false;
+	try
 	{
-		std::string plaintext;
-		if (!ReadProtectedFile(path, plaintext, &loadError)) return false;
-		try
+		Vault parsed = VaultFromJson(json::parse(plaintext));
+		if (IsVaultValid(parsed))
 		{
-			Vault parsed = VaultFromJson(json::parse(plaintext));
 			SecureZeroMemory(plaintext.data(), plaintext.size());
-			if (!IsVaultValid(parsed))
-			{
-				loadError = ERROR_INVALID_DATA;
-				return false;
-			}
 			vault = std::move(parsed);
-			loadError = ERROR_SUCCESS;
+			if (error) *error = ERROR_SUCCESS;
 			return true;
 		}
-		catch (...)
-		{
-			SecureZeroMemory(plaintext.data(), plaintext.size());
-			loadError = ERROR_INVALID_DATA;
-			return false;
-		}
-	};
-
-	DWORD primaryError = ERROR_SUCCESS;
-	if (loadValid(_path, primaryError)) { if (error) *error = ERROR_SUCCESS; return true; }
-	DWORD backupError = ERROR_SUCCESS;
-	if (loadValid(_path + L".bak", backupError)) { if (error) *error = ERROR_SUCCESS; return true; }
-	if (error) *error = primaryError != ERROR_SUCCESS ? primaryError : backupError;
+	}
+	catch (const std::exception&) {}
+	SecureZeroMemory(plaintext.data(), plaintext.size());
+	if (error) *error = ERROR_INVALID_DATA;
 	return false;
 }
 
@@ -325,59 +322,26 @@ bool localfido::LocalCredentialStore::Save(const Vault& vault, DWORD* error)
 		if (error) *error = ERROR_INVALID_DATA;
 		return false;
 	}
+	Vault previousVault;
+	if (!ReadVault(previousVault, error)) return false;
 	if (!EnsureStoreDirectory(error)) return false;
-	std::string plaintext = VaultToJson(vault).dump();
 	const std::wstring temporary = _path + L".tmp";
-	if (!WriteProtectedFile(temporary, plaintext, error))
+	const std::wstring backup = _path + L".bak";
+	DeleteFileW(temporary.c_str());
+	if (!CopyFileW(_path.c_str(), temporary.c_str(), TRUE) ||
+		!MoveFileExW(temporary.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+	{
+		if (error) *error = GetLastError();
+		DeleteFileW(temporary.c_str());
+		return false;
+	}
+	std::string plaintext = VaultToJson(vault).dump();
+	if (!WriteProtectedFile(temporary, plaintext, CREATE_ALWAYS, error))
 	{
 		SecureZeroMemory(plaintext.data(), plaintext.size());
 		return false;
 	}
 	SecureZeroMemory(plaintext.data(), plaintext.size());
-	// Never overwrite the last valid backup with a corrupt primary, and retain
-	// the previous policy for cross-resource rollback.
-	std::optional<Vault> previousVault;
-	auto readValidVault = [&](const std::wstring& path, Vault& parsed) -> bool
-	{
-		std::string protectedPlaintext;
-		DWORD ignored = ERROR_SUCCESS;
-		if (!ReadProtectedFile(path, protectedPlaintext, &ignored)) return false;
-		try
-		{
-			parsed = VaultFromJson(json::parse(protectedPlaintext));
-			SecureZeroMemory(protectedPlaintext.data(), protectedPlaintext.size());
-			return IsVaultValid(parsed);
-		}
-		catch (...)
-		{
-			SecureZeroMemory(protectedPlaintext.data(), protectedPlaintext.size());
-			return false;
-		}
-	};
-	Vault previousParsed;
-	if (readValidVault(_path, previousParsed))
-	{
-		if (!CopyFileW(_path.c_str(), (_path + L".bak").c_str(), FALSE))
-		{
-			if (error) *error = GetLastError();
-			DeleteFileW(temporary.c_str());
-			return false;
-		}
-		previousVault = std::move(previousParsed);
-	}
-	else if (readValidVault(_path + L".bak", previousParsed))
-	{
-		previousVault = std::move(previousParsed);
-	}
-	auto restorePreviousFile = [&]() -> bool
-	{
-		if (!previousVault) return false;
-		const std::wstring rollback = _path + L".rollback";
-		if (!CopyFileW((_path + L".bak").c_str(), rollback.c_str(), FALSE)) return false;
-		if (MoveFileExW(rollback.c_str(), _path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
-		DeleteFileW(rollback.c_str());
-		return false;
-	};
 	const bool hasEnforcedAccounts = std::any_of(vault.accounts.begin(), vault.accounts.end(),
 		[](const AccountRecord& account) { return account.enforced; });
 	// Publish an enforcing registry policy before the vault that depends on it.
@@ -386,7 +350,7 @@ bool localfido::LocalCredentialStore::Save(const Vault& vault, DWORD* error)
 	if (hasEnforcedAccounts && !SynchronizeEnforcedRegistry(vault, error))
 	{
 		const DWORD policyError = error ? *error : ERROR_WRITE_FAULT;
-		if (previousVault) SynchronizeEnforcedRegistry(*previousVault, nullptr);
+		SynchronizeEnforcedRegistry(previousVault, nullptr);
 		DeleteFileW(temporary.c_str());
 		if (error) *error = policyError;
 		return false;
@@ -394,7 +358,7 @@ bool localfido::LocalCredentialStore::Save(const Vault& vault, DWORD* error)
 	if (!MoveFileExW(temporary.c_str(), _path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 	{
 		const DWORD moveError = GetLastError();
-		if (hasEnforcedAccounts && previousVault) SynchronizeEnforcedRegistry(*previousVault, nullptr);
+		if (hasEnforcedAccounts) SynchronizeEnforcedRegistry(previousVault, nullptr);
 		if (error) *error = moveError;
 		DeleteFileW(temporary.c_str());
 		return false;
@@ -405,38 +369,42 @@ bool localfido::LocalCredentialStore::Save(const Vault& vault, DWORD* error)
 	if (!hasEnforcedAccounts && !SynchronizeEnforcedRegistry(vault, error))
 	{
 		const DWORD policyError = error ? *error : ERROR_WRITE_FAULT;
-		(void)restorePreviousFile();
-		if (previousVault) SynchronizeEnforcedRegistry(*previousVault, nullptr);
+		if (MoveFileExW(backup.c_str(), _path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+			SynchronizeEnforcedRegistry(previousVault, nullptr);
 		if (error) *error = policyError;
 		return false;
 	}
 	return true;
 }
 
-bool localfido::LocalCredentialStore::LoadOrCreate(Vault& vault, DWORD* error)
+DWORD localfido::LocalCredentialStore::InitializeForInstall()
 {
-	DWORD loadError = ERROR_SUCCESS;
-	if (Load(vault, &loadError)) return true;
-	if (loadError != ERROR_FILE_NOT_FOUND && loadError != ERROR_PATH_NOT_FOUND)
+	if (RegistryReader::FilterEnabled().value_or(true)) return ERROR_INVALID_STATE;
+	DWORD error = ERROR_SUCCESS;
+	Vault vault;
+	if (Load(vault, &error)) return vault.accounts.empty() ? ERROR_SUCCESS : ERROR_ALREADY_EXISTS;
+	if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return error;
+	DWORD size = 0;
+	const LONG priorPolicy = RegGetValueW(HKEY_LOCAL_MACHINE, CONFIG_REGISTRY_PATH, ENFORCED_SIDS_REGISTRY_VALUE,
+		RRF_RT_ANY | RRF_SUBKEY_WOW6464KEY, nullptr, nullptr, &size);
+	if (priorPolicy != ERROR_FILE_NOT_FOUND) return priorPolicy == ERROR_SUCCESS ? ERROR_ALREADY_EXISTS : priorPolicy;
+	if (!EnsureStoreDirectory(&error)) return error;
+	for (const auto suffix : { L".bak", L".tmp", L".rollback" })
 	{
-		if (error) *error = loadError;
-		return false;
+		if (GetFileAttributesW((_path + suffix).c_str()) != INVALID_FILE_ATTRIBUTES) return ERROR_ALREADY_EXISTS;
+		error = GetLastError();
+		if (error != ERROR_FILE_NOT_FOUND) return error;
 	}
-	vault = {};
 	vault.machineId = GenerateHexId();
-	if (vault.machineId.empty())
-	{
-		if (error) *error = ERROR_GEN_FAILURE;
-		return false;
-	}
+	if (vault.machineId.empty()) return ERROR_GEN_FAILURE;
 	vault.rpId = "wfl-" + vault.machineId + ".login.local";
-	return Save(vault, error);
+	return WriteProtectedFile(_path, VaultToJson(vault).dump(), CREATE_NEW, &error) ? ERROR_SUCCESS : error;
 }
 
 std::optional<localfido::AccountRecord> localfido::LocalCredentialStore::FindAccount(const std::wstring& sid, DWORD* error)
 {
 	Vault vault;
-	if (!LoadOrCreate(vault, error)) return std::nullopt;
+	if (!Load(vault, error)) return std::nullopt;
 	const auto it = std::find_if(vault.accounts.begin(), vault.accounts.end(), [&](const AccountRecord& item) { return _wcsicmp(item.sid.c_str(), sid.c_str()) == 0; });
 	if (it == vault.accounts.end()) return std::nullopt;
 	return *it;
@@ -445,7 +413,7 @@ std::optional<localfido::AccountRecord> localfido::LocalCredentialStore::FindAcc
 bool localfido::LocalCredentialStore::UpsertAccount(const AccountRecord& account, DWORD* error)
 {
 	Vault vault;
-	if (!LoadOrCreate(vault, error)) return false;
+	if (!Load(vault, error)) return false;
 	const auto it = std::find_if(vault.accounts.begin(), vault.accounts.end(), [&](const AccountRecord& item) { return _wcsicmp(item.sid.c_str(), account.sid.c_str()) == 0; });
 	if (it == vault.accounts.end()) vault.accounts.push_back(account); else *it = account;
 	return Save(vault, error);
@@ -454,7 +422,7 @@ bool localfido::LocalCredentialStore::UpsertAccount(const AccountRecord& account
 bool localfido::LocalCredentialStore::RemoveCredential(const std::wstring& sid, const std::string& credentialId, DWORD* error)
 {
 	Vault vault;
-	if (!LoadOrCreate(vault, error)) return false;
+	if (!Load(vault, error)) return false;
 	const auto account = std::find_if(vault.accounts.begin(), vault.accounts.end(), [&](const AccountRecord& item) { return _wcsicmp(item.sid.c_str(), sid.c_str()) == 0; });
 	if (account == vault.accounts.end())
 	{
@@ -479,7 +447,7 @@ bool localfido::LocalCredentialStore::RemoveCredential(const std::wstring& sid, 
 bool localfido::LocalCredentialStore::SetEnforced(const std::wstring& sid, bool enforced, DWORD* error)
 {
 	Vault vault;
-	if (!LoadOrCreate(vault, error)) return false;
+	if (!Load(vault, error)) return false;
 	const auto account = std::find_if(vault.accounts.begin(), vault.accounts.end(), [&](const AccountRecord& item) { return _wcsicmp(item.sid.c_str(), sid.c_str()) == 0; });
 	if (account == vault.accounts.end() || (enforced && account->credentials.empty()))
 	{
@@ -493,7 +461,7 @@ bool localfido::LocalCredentialStore::SetEnforced(const std::wstring& sid, bool 
 bool localfido::LocalCredentialStore::RefreshLocalAccounts(DWORD* error)
 {
 	Vault vault;
-	if (!LoadOrCreate(vault, error)) return false;
+	if (!Load(vault, error)) return false;
 	bool changed = false;
 	for (auto it = vault.accounts.begin(); it != vault.accounts.end();)
 	{

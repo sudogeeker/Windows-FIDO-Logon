@@ -108,7 +108,7 @@ $filter = Get-Content -LiteralPath (Join-Path $root 'CredentialProviderFilter\CC
 foreach ($required in @('allowed[index] = FALSE', 'never restore TRUE')) {
     if ($filter -notmatch [regex]::Escape($required)) { throw "Credential Provider Filter deny-only contract missing: $required" }
 }
-foreach ($required in @('_filterEnabled && !isOurProvider', '!_filterEnabled && isOurProvider')) {
+foreach ($required in @('FilterEnabled().value_or(true)', 'isOurProvider != useFidoProvider')) {
     if ($filter -notmatch [regex]::Escape($required)) { throw "Credential Provider enablement filter contract missing: $required" }
 }
 if ($filter -match 'allowed\[index\]\s*=\s*IsEqualGUID') { throw 'Credential Provider Filter must not overwrite shared allow decisions' }

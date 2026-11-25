@@ -4,6 +4,7 @@
 #include "core/CCredential.h"
 #include "Localization.h"
 
+#include <wincred.h>
 #include <iostream>
 #include <stdexcept>
 
@@ -18,6 +19,25 @@ namespace
 	void Require(bool condition, const char* message)
 	{
 		if (!condition) throw std::runtime_error(message);
+	}
+
+	void TestPasswordProtection()
+	{
+		constexpr wchar_t password[] = L"Local test fixture";
+		PWSTR protectedPassword = nullptr;
+		Require(SUCCEEDED(ProtectIfNecessaryAndCopyPassword(password, CPUS_LOGON, &protectedPassword)),
+			"could not protect password");
+		PWSTR secondCopy = nullptr;
+		const HRESULT status = ProtectIfNecessaryAndCopyPassword(protectedPassword, CPUS_UNLOCK_WORKSTATION, &secondCopy);
+		const bool same = SUCCEEDED(status) && wcscmp(protectedPassword, secondCopy) == 0;
+		wchar_t recovered[64]{};
+		DWORD characters = ARRAYSIZE(recovered);
+		const bool roundTrip = CredUnprotectW(FALSE, protectedPassword, static_cast<DWORD>(wcslen(protectedPassword) + 1),
+			recovered, &characters) && wcscmp(recovered, password) == 0;
+		SecureZeroMemory(recovered, sizeof(recovered));
+		CoTaskMemFree(secondCopy);
+		CoTaskMemFree(protectedPassword);
+		Require(same && roundTrip, "password protection changed the credential or double-encrypted it");
 	}
 
 	struct CredentialEvents : ICredentialProviderCredentialEvents
@@ -211,6 +231,7 @@ int main()
 	g_hinst = GetModuleHandleW(nullptr);
 	try
 	{
+		TestPasswordProtection();
 		TestCredentialCallbacks();
 		TestProviderEnumeration();
 		std::cout << "Credential UI tests passed.\n";
