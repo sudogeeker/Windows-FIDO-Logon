@@ -762,10 +762,10 @@ namespace
 		{
 			if (const auto conflict = localfido::FindConflictingFilter())
 			{
-				const std::wstring warning = L"Another Credential Provider Filter is registered:\r\n" + conflict->name +
+				const std::wstring warning = L"Windows has another sign-in filter:\r\n" + conflict->name +
 					L"\r\n" + conflict->clsid +
-					L"\r\n\r\nMultiple filters may hide sign-in tiles unexpectedly. Continue and enable MFA anyway?";
-				if (ShowMessage(app.window, warning, L"Credential Provider Filter conflict", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+					L"\r\n\r\nIf it hides Windows FIDO Logon, you may be unable to sign in. Enable MFA anyway?";
+				if (ShowMessage(app.window, warning, L"Check sign-in compatibility", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
 					return;
 				allowFilterConflict = true;
 			}

@@ -4,6 +4,7 @@
 #include "../Manager/main.cpp"
 #undef wWinMain
 #include "BrokerPipeIo.h"
+#include "IsolatedRegistry.h"
 #include <atomic>
 #include <iostream>
 
@@ -84,12 +85,43 @@ namespace
 
 	void TestFilterRecognition()
 	{
-		const std::wstring clsid = L"{DDC0EED2-ADBE-40B6-A217-EDE16A79A0DE}";
-		Require(localfido::MatchesWindowsGenericFilter(clsid, L"credprovs.dll", L"C:\\Windows\\System32"), "built-in Filter rejected");
-		Require(localfido::MatchesWindowsGenericFilter(clsid, L"\"C:\\Windows\\System32\\credprovs.dll\"", L"C:\\Windows\\System32"), "quoted built-in path rejected");
-		Require(!localfido::MatchesWindowsGenericFilter(clsid, L"C:\\Temp\\credprovs.dll", L"C:\\Windows\\System32"), "non-system server accepted");
-		Require(!localfido::MatchesWindowsGenericFilter(clsid, L"C:\\Windows\\System32\\thirdparty.dll", L"C:\\Windows\\System32"), "third-party system DLL accepted");
-		Require(!localfido::MatchesWindowsGenericFilter(L"{other}", L"credprovs.dll", L"C:\\Windows\\System32"), "unknown Filter accepted");
+		const std::wstring generic = L"{DDC0EED2-ADBE-40B6-A217-EDE16A79A0DE}";
+		const std::wstring remote = L"{ABAB58FA-6248-41B2-8A93-BC708BDA572D}";
+		const std::wstring other = L"{00000000-0000-0000-0000-000000000001}";
+		const std::wstring filters = std::wstring(localfido::kFilterRegistry) + L"\\";
+		constexpr wchar_t display[] = L"RemoteDeviceLockFilter";
+		constexpr wchar_t server[] = L"%SystemRoot%\\System32\\RemoteDeviceLockCredProvider.dll";
+		IsolatedRegistry registry;
+		auto setServer = [&](const std::wstring& clsid, const std::wstring& value, DWORD type = REG_SZ)
+		{
+			const auto path = L"SOFTWARE\\Classes\\CLSID\\" + clsid + L"\\InprocServer32";
+			registry.Set(path.c_str(), nullptr, type, value.c_str(), static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+		};
+		registry.CreateKey((filters + localfido::kOurFilterClsid).c_str());
+		registry.CreateKey((filters + generic).c_str());
+		setServer(generic, L"\"%SystemRoot%\\System32\\credprovs.dll\"", REG_EXPAND_SZ);
+		registry.Redirect();
+		Require(!localfido::FindConflictingFilter(), "built-in GenericFilter rejected");
+		setServer(generic, L"C:\\Temp\\credprovs.dll");
+		Require(localfido::FindConflictingFilter().has_value(), "non-system GenericFilter accepted");
+		setServer(generic, L"%SystemRoot%\\System32\\credprovs.dll", REG_EXPAND_SZ);
+		registry.Set((filters + remote).c_str(), nullptr, REG_SZ, display, sizeof(display));
+		const auto missing = localfido::FindConflictingFilter();
+		Require(missing && missing->clsid == remote && missing->name == display, "missing remote lock server not reported");
+		for (const auto invalid : { L"C:\\Temp\\RemoteDeviceLockCredProvider.dll", L"%SystemRoot%\\System32\\credprovs.dll",
+			L"%SystemRoot%\\System32\\thirdparty.dll", L".\\RemoteDeviceLockCredProvider.dll" })
+		{
+			setServer(remote, invalid, REG_EXPAND_SZ);
+			Require(localfido::FindConflictingFilter().has_value(), "wrong remote lock server accepted");
+		}
+		setServer(remote, server, REG_BINARY);
+		Require(localfido::FindConflictingFilter().has_value(), "binary remote lock server accepted");
+		setServer(remote, server, REG_EXPAND_SZ);
+		Require(!localfido::FindConflictingFilter(), "Windows RemoteDeviceLockFilter misidentified as a conflict");
+		registry.Set((filters + other).c_str(), nullptr, REG_SZ, display, sizeof(display));
+		setServer(other, server, REG_EXPAND_SZ);
+		const auto conflict = localfido::FindConflictingFilter();
+		Require(conflict && conflict->clsid == other, "matching display name and DLL hid an unknown filter");
 	}
 
 	void TestUi()
