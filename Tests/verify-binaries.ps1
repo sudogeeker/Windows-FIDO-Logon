@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$version = (& (Join-Path $PSScriptRoot 'validate-version.ps1') | Select-Object -Last 1).Trim()
 $targets = @(
     'WindowsFidoLogonCredentialProvider.dll',
     'WindowsFidoLogonFilter.dll',
@@ -19,9 +20,21 @@ $forbiddenImports = @(
 foreach ($name in $targets) {
     $path = Join-Path $BuildDirectory $name
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing runtime binary: $path" }
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath $path).Path)
+    $fileVersion = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
+    $productVersion = '{0}.{1}.{2}.{3}' -f $info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart
+    if ($fileVersion -ne "$version.0" -or $productVersion -ne "$version.0") {
+        throw "Expected $version.0 for ${name}; file version $fileVersion, product version $productVersion."
+    }
 
     $imports = (& $DumpbinPath /nologo /imports $path 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) { throw "dumpbin /imports failed for $name" }
+    if ($name -eq 'WindowsFidoLogonBroker.exe') {
+        foreach ($required in @('LogonUserW', 'EqualSid', 'SetFileSecurityW')) {
+            if ($imports -notmatch "\b$required\b") { throw "Broker is missing Windows security import $required." }
+        }
+        if ($imports -match '\bRegOverridePredefKey\b') { throw 'Broker contains test registry redirection.' }
+    }
     foreach ($pattern in $forbiddenImports) {
         if ($imports -match ('(?im)^\s*' + [regex]::Escape($pattern).Replace('\*', '.*') + '\s*$')) {
             throw "Forbidden dynamic import in ${name}: $pattern"
@@ -36,4 +49,4 @@ foreach ($name in $targets) {
 
 }
 
-Write-Host 'Runtime binary import and hardening checks passed.' -ForegroundColor Green
+Write-Host 'Runtime binary version, import and hardening checks passed.' -ForegroundColor Green

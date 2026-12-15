@@ -35,6 +35,7 @@ enum class UiTextId
 	TouchKey,
 	KeyVerificationFailed,
 	KeyVerificationIncomplete,
+	KeyVerificationExpired,
 	KeyVerified,
 	PasswordUpdateFailed,
 	PasswordMustChange,

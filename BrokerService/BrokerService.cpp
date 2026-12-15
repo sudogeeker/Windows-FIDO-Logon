@@ -26,8 +26,6 @@ using json = nlohmann::json;
 
 namespace
 {
-	constexpr auto kSessionLifetime = std::chrono::seconds(120);
-	constexpr size_t kMaximumCredentialsPerAccount = 64;
 	constexpr size_t kMaximumSessions = 256;
 	constexpr size_t kMaximumSessionsPerCaller = 32;
 	constexpr DWORD kPipeIoTimeoutMs = 5000;
@@ -91,7 +89,7 @@ namespace
 	{
 		std::string label = request.value(name, fallback);
 		if (label.empty()) label = fallback;
-		if (label.size() > 128 || std::any_of(label.begin(), label.end(), [](unsigned char value) { return value < 0x20 || value == 0x7f; }))
+		if (label.size() > localfido::kMaximumLabelBytes || std::any_of(label.begin(), label.end(), [](unsigned char value) { return value < 0x20 || value == 0x7f; }))
 			throw std::runtime_error("invalid security-key label");
 		return label;
 	}
@@ -148,7 +146,7 @@ namespace
 
 	bool IsSameSid(const std::wstring& left, const std::wstring& right)
 	{
-		return _wcsicmp(left.c_str(), right.c_str()) == 0;
+		return left.size() == right.size() && _wcsicmp(left.c_str(), right.c_str()) == 0;
 	}
 
 
@@ -253,16 +251,16 @@ namespace
 	}
 }
 
-DWORD BrokerService::Run(HANDLE stopEvent)
+DWORD BrokerService::Run(HANDLE stopEvent, const std::function<void()>& ready, const wchar_t* pipeName)
 {
 	DWORD startupError = ERROR_SUCCESS;
-	if (!_store.RefreshLocalAccounts(&startupError)) return startupError;
+	if (!_store.RefreshLocalAccounts(&startupError)) return startupError ? startupError : ERROR_INVALID_DATA;
 	PSECURITY_DESCRIPTOR descriptor = nullptr;
 	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
 		L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", SDDL_REVISION_1, &descriptor, nullptr)) return GetLastError();
 	SECURITY_ATTRIBUTES attributes{ sizeof(attributes), descriptor, FALSE };
 	HANDLE pipe = CreateNamedPipeW(
-		localfido::kBrokerPipeName,
+		pipeName,
 		PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
 		PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
 		1,
@@ -276,6 +274,7 @@ DWORD BrokerService::Run(HANDLE stopEvent)
 		LocalFree(descriptor);
 		return error;
 	}
+	if (ready) ready();
 	while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT)
 	{
 		if (ConnectWithStop(pipe, stopEvent))
@@ -317,7 +316,9 @@ bool BrokerService::GetCaller(HANDLE pipe, Caller& caller, std::string& error)
 		RevertToSelf();
 		return false;
 	}
-	const bool found = TokenSid(token, caller.sid);
+	DWORD returned = 0;
+	const bool found = TokenSid(token, caller.sid) &&
+		GetTokenInformation(token, TokenSessionId, &caller.desktopSession, sizeof(caller.desktopSession), &returned);
 	caller.isSystem = found && localfido::IsLocalSystemSid(caller.sid);
 	caller.isElevatedAdmin = caller.isSystem || TokenIsElevatedAdmin(token);
 	CloseHandle(token);
@@ -335,7 +336,8 @@ bool BrokerService::ProcessRequest(HANDLE pipe, std::string_view input, std::str
 		if (input.empty() || input.size() > localfido::kMaxBrokerMessageBytes) throw std::runtime_error("invalid request size");
 		request = json::parse(input.begin(), input.end(), nullptr, false);
 		if (request.is_discarded()) throw std::runtime_error("invalid request JSON");
-		if (request.value("version", 0u) != localfido::kBrokerProtocolVersion) throw std::runtime_error("unsupported Broker protocol version");
+		if (!request.contains("version") || !request.at("version").is_number_unsigned() ||
+			request.at("version") != localfido::kBrokerProtocolVersion) throw std::runtime_error("unsupported Broker protocol version");
 		Caller caller;
 		std::string error;
 		if (!GetCaller(pipe, caller, error)) throw std::runtime_error(error);
@@ -350,15 +352,16 @@ bool BrokerService::ProcessRequest(HANDLE pipe, std::string_view input, std::str
 	return response.value("ok", false);
 }
 
-std::string BrokerService::PutSession(Session session)
+std::string BrokerService::PutSession(Session& session)
 {
 	if (session.challenge.empty() || session.rpId.empty() || session.origin.empty())
 		throw std::runtime_error("unable to create cryptographic session");
-	session.expiresAt = std::chrono::steady_clock::now() + kSessionLifetime;
+	const auto now = GetTickCount64();
+	session.expiresAtMs = now + localfido::kSessionLifetimeMs;
 	std::lock_guard<std::mutex> lock(_sessionsMutex);
 	for (auto it = _sessions.begin(); it != _sessions.end();)
 	{
-		if (it->second.expiresAt <= std::chrono::steady_clock::now()) it = _sessions.erase(it); else ++it;
+		if (it->second.expiresAtMs <= now) it = _sessions.erase(it); else ++it;
 	}
 	if (_sessions.size() >= kMaximumSessions ||
 		std::count_if(_sessions.begin(), _sessions.end(), [&](const auto& value)
@@ -378,21 +381,27 @@ bool BrokerService::TakeSession(const std::string& id, const Caller& caller, Ses
 	std::lock_guard<std::mutex> lock(_sessionsMutex);
 	const auto it = _sessions.find(id);
 	if (it == _sessions.end()) { error = "unknown or already-used session"; return false; }
+	if (it->second.kind == SessionKind::Approval) { error = "wrong session type"; return false; }
+	if (!IsSameSid(caller.sid, it->second.callerSid)) { error = "session belongs to another user"; return false; }
+	if (!it->second.approvalAction.empty() && (!caller.isElevatedAdmin || caller.desktopSession != it->second.desktopSession))
+		{ error = "administrator approval required"; return false; }
 	session = it->second;
 	_sessions.erase(it); // consume before validation to prevent replay
-	if (session.expiresAt <= std::chrono::steady_clock::now()) { error = "session expired"; return false; }
+	if (session.expiresAtMs <= GetTickCount64()) { error = "session expired"; return false; }
 	if (session.kind != expected) { error = "wrong session type"; return false; }
-	if (!caller.isSystem && !IsSameSid(caller.sid, session.callerSid)) { error = "session belongs to another user"; return false; }
 	return true;
 }
 
 json BrokerService::CreateAuthChallenge(const Session& session, const localfido::AccountRecord& account)
 {
 	json ids = json::array();
-	for (const auto& credential : account.credentials) ids.push_back(credential.credentialId);
+	for (const auto& credential : account.credentials)
+		if (session.selectedCredential.empty() || session.selectedCredential == credential.credentialId)
+			ids.push_back(credential.credentialId);
+	if (ids.empty()) throw std::runtime_error("selected credential is no longer registered");
 	return {
 		{"enforced", true}, {"rpId", session.rpId}, {"origin", session.origin},
-		{"challenge", session.challenge}, {"credentialIds", ids}
+		{"challenge", session.challenge}, {"credentialIds", ids}, {"expiresAtMs", session.expiresAtMs}
 	};
 }
 
@@ -404,38 +413,148 @@ json BrokerService::CreateRegistrationChallenge(const Session& session, const lo
 	if (userId.empty()) throw std::runtime_error("unable to generate registration user handle");
 	return {
 		{"sessionId", ""}, {"rpId", session.rpId}, {"origin", session.origin},
-		{"challenge", session.challenge}, {"userId", userId}, {"excludeCredentials", excludes}
+		{"challenge", session.challenge}, {"userId", userId}, {"excludeCredentials", excludes},
+		{"expiresAtMs", session.expiresAtMs}
 	};
 }
 
-bool BrokerService::VerifySessionAssertion(const Session& session, const json& assertionValue, std::string& error)
+json BrokerService::IssueChallenge(Session& session, const localfido::AccountRecord* account)
 {
-	auto account = _store.FindAccount(session.targetSid);
+	if (session.kind == SessionKind::Registration)
+	{
+		if (account && account->credentials.size() >= localfido::kMaximumCredentialsPerAccount)
+			throw std::runtime_error("maximum registered security-key count reached");
+		const auto id = PutSession(session);
+		auto registration = CreateRegistrationChallenge(session, account);
+		registration["sessionId"] = id;
+		return { {"ok", true}, {"registration", registration} };
+	}
+	if (!account || account->credentials.empty()) throw std::runtime_error("account has no registered credentials");
+	const auto id = PutSession(session);
+	auto challenge = CreateAuthChallenge(session, *account);
+	challenge["sessionId"] = id;
+	challenge["ok"] = true;
+	return challenge;
+}
+
+json BrokerService::PrepareApproval(Session& session, const Caller& caller, const std::string& action)
+{
+	if (!IsSameSid(caller.sid, session.targetSid)) throw std::runtime_error("access denied");
+	std::wstring computer;
+	if (!localfido::ResolveLocalSid(caller.sid, session.username, computer))
+		throw std::runtime_error("unable to resolve the current local account");
+	session.kind = SessionKind::Approval;
+	session.approvalAction = action;
+	session.desktopSession = caller.desktopSession;
+	return { {"ok", true}, {"approvalId", PutSession(session)} };
+}
+
+json BrokerService::HandleApproval(const Caller& caller, const json& request, localfido::Vault& vault, bool consume)
+{
+	if (!caller.isElevatedAdmin) throw std::runtime_error("administrator elevation is required");
+	const auto id = request.at("approvalId").get<std::string>();
+	Session session;
+	{
+		std::lock_guard<std::mutex> lock(_sessionsMutex);
+		const auto pending = _sessions.find(id);
+		if (pending == _sessions.end() || pending->second.kind != SessionKind::Approval ||
+			pending->second.desktopSession != caller.desktopSession || pending->second.expiresAtMs <= GetTickCount64())
+			throw std::runtime_error("unknown or expired approval");
+		session = pending->second;
+		if (consume) _sessions.erase(pending);
+	}
+	std::wstring username, computer;
+	if (session.rpId != vault.rpId || !localfido::ResolveLocalSid(session.targetSid, username, computer) ||
+		username != session.username) throw std::runtime_error("account changed during approval");
+	const auto account = vault.FindAccount(session.targetSid);
+	const size_t count = account ? account->credentials.size() : 0;
+	if (!consume)
+	{
+		return { {"ok", true}, {"action", session.approvalAction}, {"sid", Convert::ToString(session.targetSid)},
+			{"username", Convert::ToString(username)}, {"label", session.label}, {"credentialId", session.selectedCredential},
+			{"credentialCount", count}, {"allowFilterConflict", session.allowFilterConflict} };
+	}
+	if (request.at("action") != session.approvalAction || request.at("credentialCount") != count)
+		throw std::runtime_error("approval details have changed");
+	if (session.approvalAction == "enable" || session.approvalAction == "disable")
+	{
+		const bool enabled = session.approvalAction == "enable";
+		if (!account || account->enforced == enabled) throw std::runtime_error("policy changed during approval");
+		ApplyPolicy(vault, session.targetSid, enabled, session.allowFilterConflict && request.value("allowFilterConflict", false));
+		return { {"ok", true} };
+	}
+	if (session.approvalAction == "register") session.kind = SessionKind::Registration;
+	else if (session.approvalAction == "test" && !session.selectedCredential.empty()) session.kind = SessionKind::Authentication;
+	else throw std::runtime_error("unsupported approval");
+	session.callerSid = caller.sid;
+	session.challenge = RandomId(32);
+	return IssueChallenge(session, account);
+}
+
+void BrokerService::ApplyPolicy(localfido::Vault& vault, const std::wstring& sid, bool enabled, bool allowFilterConflict)
+{
+	if (enabled)
+	{
+		std::wstring conflict;
+		DWORD filterError = ERROR_SUCCESS;
+		if (HasConflictingCredentialProviderFilter(conflict, filterError) && !allowFilterConflict)
+			throw std::runtime_error("another global Credential Provider Filter is registered: " + Convert::ToString(conflict));
+		if (filterError != ERROR_SUCCESS) throw std::runtime_error("unable to inspect installed Credential Provider Filters");
+	}
+	if (!_store.SetEnforced(vault, sid, enabled))
+		throw std::runtime_error("unable to change enforcement policy (at least one registered key is required before enabling)");
+}
+
+bool BrokerService::VerifySessionAssertion(localfido::Vault& vault, const Session& session, const json& assertionValue,
+	bool& counterChanged, std::string& error)
+{
+	auto account = vault.FindAccount(session.targetSid);
 	if (!account || account->credentials.empty()) { error = "account has no registered credentials"; return false; }
 	const FIDOSignResponse assertion = AssertionFromJson(assertionValue);
 	if (assertion.assertions.size() != 1) { error = "exactly one assertion is required"; return false; }
+	if (session.rpId != vault.rpId || (!session.selectedCredential.empty() &&
+		session.selectedCredential != assertion.assertions.front().credentialid))
+	{
+		error = "credential does not match the requested test";
+		return false;
+	}
 	const auto record = std::find_if(account->credentials.begin(), account->credentials.end(), [&](const localfido::CredentialRecord& item)
 		{ return item.credentialId == assertion.assertions.front().credentialid; });
 	if (record == account->credentials.end()) { error = "credential is not registered for this SID"; return false; }
 	uint32_t counter = 0;
 	if (!localfido::FidoVerifier::VerifyAssertion(*record, session.challenge, session.rpId, session.origin, assertion, counter, error)) return false;
+	counterChanged = record->signCount != counter;
 	record->signCount = counter;
-	DWORD storeError = ERROR_SUCCESS;
-	if (!_store.UpsertAccount(*account, &storeError)) { error = "unable to update credential counter"; return false; }
 	return true;
 }
 
 bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 {
-	DWORD refreshError = ERROR_SUCCESS;
-	if (!_store.RefreshLocalAccounts(&refreshError)) throw std::runtime_error("unable to refresh local account state");
 	const std::string operation = request.value("op", "");
+	if (operation == "cancel_session")
+	{
+		const auto id = request.at("sessionId").get<std::string>();
+		std::lock_guard<std::mutex> lock(_sessionsMutex);
+		const auto pending = _sessions.find(id);
+		if (pending != _sessions.end() && IsSameSid(caller.sid, pending->second.callerSid))
+			_sessions.erase(pending);
+		response = { {"ok", true} };
+		return true;
+	}
+	localfido::Vault vault;
+	DWORD storeError = ERROR_SUCCESS;
+	if (!_store.RefreshLocalAccounts(&storeError, &vault)) throw std::runtime_error("unable to refresh local account state");
+	if (operation == "describe_approval" || operation == "approve")
+	{
+		response = HandleApproval(caller, request, vault, operation == "approve");
+		return true;
+	}
 	if (operation == "status")
 	{
 		const std::wstring sid = Convert::ToWString(request.at("sid").get<std::string>());
 		if (!caller.isSystem && !caller.isElevatedAdmin && !IsSameSid(caller.sid, sid)) throw std::runtime_error("access denied");
-		auto account = _store.FindAccount(sid);
-		response = { {"ok", true}, {"found", account.has_value()}, {"enforced", account && account->enforced} };
+		const auto account = vault.FindAccount(sid);
+		response = { {"ok", true}, {"found", account != nullptr}, {"enforced", account && account->enforced} };
 		if (account)
 		{
 			response["username"] = Convert::ToString(account->username);
@@ -445,18 +564,14 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		return true;
 	}
 
-	localfido::Vault vault;
-	DWORD storeError = ERROR_SUCCESS;
-	if (!_store.Load(vault, &storeError)) throw std::runtime_error("credential vault unavailable");
 	const std::string origin = "https://" + vault.rpId;
 
 	if (operation == "begin_auth")
 	{
 		const std::wstring sid = Convert::ToWString(request.at("sid").get<std::string>());
 		if (!caller.isSystem && !IsSameSid(caller.sid, sid)) throw std::runtime_error("access denied");
-		const auto account = std::find_if(vault.accounts.begin(), vault.accounts.end(),
-			[&](const localfido::AccountRecord& item) { return IsSameSid(item.sid, sid); });
-		if (account == vault.accounts.end() || !account->enforced)
+		const auto account = vault.FindAccount(sid);
+		if (!account || !account->enforced)
 		{
 			if (localfido::LocalCredentialStore::IsSidEnforced(sid))
 				throw std::runtime_error("MFA policy state is inconsistent; authentication is blocked");
@@ -471,10 +586,7 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		session.challenge = RandomId(32);
 		session.rpId = vault.rpId;
 		session.origin = origin;
-		const std::string id = PutSession(session);
-		response = CreateAuthChallenge(session, *account);
-		response["sessionId"] = id;
-		response["ok"] = true;
+		response = IssueChallenge(session, account);
 		return true;
 	}
 
@@ -483,7 +595,9 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		Session session;
 		std::string error;
 		if (!TakeSession(request.at("sessionId").get<std::string>(), caller, SessionKind::Authentication, session, error)) throw std::runtime_error(error);
-		if (!VerifySessionAssertion(session, request.at("assertion"), error)) throw std::runtime_error(error);
+		bool counterChanged = false;
+		if (!VerifySessionAssertion(vault, session, request.at("assertion"), counterChanged, error)) throw std::runtime_error(error);
+		if (counterChanged && !_store.Save(vault)) throw std::runtime_error("unable to update credential counter");
 		response = { {"ok", true} };
 		return true;
 	}
@@ -492,19 +606,25 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 	{
 		const std::wstring sid = Convert::ToWString(request.at("sid").get<std::string>());
 		if (!caller.isSystem && !IsSameSid(caller.sid, sid)) throw std::runtime_error("access denied");
-		auto account = _store.FindAccount(sid);
+		const auto account = vault.FindAccount(sid);
 		if (!account || account->credentials.empty()) throw std::runtime_error("account has no registered credentials");
 		Session session;
+		session.selectedCredential = request.value("credentialId", "");
+		if (!session.selectedCredential.empty() && std::none_of(account->credentials.begin(), account->credentials.end(),
+			[&](const auto& item) { return item.credentialId == session.selectedCredential; }))
+			throw std::runtime_error("selected credential is no longer registered");
 		session.kind = SessionKind::Authentication;
 		session.callerSid = caller.sid;
 		session.targetSid = sid;
 		session.challenge = RandomId(32);
 		session.rpId = vault.rpId;
 		session.origin = origin;
-		const std::string id = PutSession(session);
-		response = CreateAuthChallenge(session, *account);
-		response["sessionId"] = id;
-		response["ok"] = true;
+		if (request.value("requestApproval", false))
+		{
+			if (session.selectedCredential.empty() || !IsSameSid(caller.sid, sid)) throw std::runtime_error("select your own key to test");
+			response = PrepareApproval(session, caller, "test");
+		}
+		else response = IssueChallenge(session, account);
 		return true;
 	}
 
@@ -521,12 +641,12 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 			throw std::runtime_error("target is not the current local account");
 		}
 		DWORD passwordError = ERROR_SUCCESS;
-		const bool passwordOk = localfido::ValidateLocalPassword(resolvedName, password, &passwordError);
+		const bool passwordOk = localfido::ValidateLocalPassword(resolvedName, caller.sid, password, &passwordError);
 		SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
 		if (!passwordOk) throw std::runtime_error("Windows password validation failed (Windows error " + std::to_string(passwordError) + ").");
 
-		auto account = _store.FindAccount(sid);
-		if (account && account->credentials.size() >= kMaximumCredentialsPerAccount)
+		const auto account = vault.FindAccount(sid);
+		if (account && account->credentials.size() >= localfido::kMaximumCredentialsPerAccount)
 			throw std::runtime_error("maximum registered security-key count reached");
 		Session session;
 		session.callerSid = caller.sid;
@@ -537,10 +657,8 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		session.origin = origin;
 		session.challenge = RandomId(32);
 		session.kind = SessionKind::Registration;
-		const std::string id = PutSession(session);
-		json registration = CreateRegistrationChallenge(session, account ? &*account : nullptr);
-		registration["sessionId"] = id;
-		response = { {"ok", true}, {"registration", registration} };
+		response = request.value("requestApproval", false) ?
+			PrepareApproval(session, caller, "register") : IssueChallenge(session, account);
 		return true;
 	}
 
@@ -554,9 +672,8 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 			session.challenge, session.rpId, session.origin,
 			request.at("attestationObject").get<std::string>(), request.at("clientDataJson").get<std::string>(), registration, error))
 			throw std::runtime_error(error);
-		localfido::Vault current;
-		if (!_store.Load(current)) throw std::runtime_error("credential vault unavailable");
-		for (const auto& account : current.accounts)
+		if (session.rpId != vault.rpId) throw std::runtime_error("registration has expired");
+		for (const auto& account : vault.accounts)
 			for (const auto& credential : account.credentials)
 				if (credential.credentialId == registration.credentialId) throw std::runtime_error("credential is already registered");
 		localfido::CredentialRecord record;
@@ -567,22 +684,17 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		record.label = session.label;
 		record.createdAt = UtcNow();
 		record.signCount = registration.signCount;
-		auto account = std::find_if(current.accounts.begin(), current.accounts.end(), [&](const localfido::AccountRecord& value) { return IsSameSid(value.sid, session.targetSid); });
-		if (account == current.accounts.end())
+		auto account = vault.FindAccount(session.targetSid);
+		if (!account)
 		{
-			localfido::AccountRecord created;
-			created.sid = session.targetSid;
-			created.username = session.username;
-			current.accounts.push_back(std::move(created));
-			account = std::prev(current.accounts.end());
+			account = &vault.accounts.emplace_back();
+			account->sid = session.targetSid;
 		}
-		else
-		{
-			account->username = session.username;
-		}
-		if (account->credentials.size() >= kMaximumCredentialsPerAccount) throw std::runtime_error("maximum registered security-key count reached");
+		account->username = session.username;
+		if (account->credentials.size() >= localfido::kMaximumCredentialsPerAccount) throw std::runtime_error("maximum registered security-key count reached");
 		account->credentials.push_back(std::move(record));
-		if (!_store.Save(current)) throw std::runtime_error("unable to save registered credential");
+		if (!_store.Save(vault, &storeError))
+			throw std::runtime_error(storeError == ERROR_FILE_TOO_LARGE ? "credential vault capacity exceeded" : "unable to save registered credential");
 		response = { {"ok", true}, {"credentialCount", account->credentials.size()} };
 		return true;
 	}
@@ -596,11 +708,11 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		std::wstring resolvedName, computer, resolvedSid;
 		const bool localAccount = localfido::ResolveLocalAccount(username, resolvedName, computer, resolvedSid) && IsSameSid(sid, resolvedSid);
 		DWORD passwordError = ERROR_SUCCESS;
-		const bool passwordOk = localAccount && localfido::ValidateLocalPassword(resolvedName, password, &passwordError);
+		const bool passwordOk = localAccount && localfido::ValidateLocalPassword(resolvedName, caller.sid, password, &passwordError);
 		SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
 		if (!localAccount) throw std::runtime_error("Unable to resolve the current local account.");
 		if (!passwordOk) throw std::runtime_error("Windows password validation failed (Windows error " + std::to_string(passwordError) + ").");
-		auto account = _store.FindAccount(sid);
+		const auto account = vault.FindAccount(sid);
 		if (!account || account->credentials.empty()) throw std::runtime_error("account has no registered credentials");
 		if (account->enforced && account->credentials.size() <= 1) throw std::runtime_error("enforced accounts must retain at least one credential");
 		const std::string credentialId = request.at("credentialId").get<std::string>();
@@ -635,18 +747,18 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		std::wstring resolvedName, computer, resolvedSid;
 		const bool localAccount = localfido::ResolveLocalAccount(username, resolvedName, computer, resolvedSid) && IsSameSid(sid, resolvedSid);
 		DWORD passwordError = ERROR_SUCCESS;
-		const bool passwordOk = localAccount && localfido::ValidateLocalPassword(resolvedName, password, &passwordError);
+		const bool passwordOk = localAccount && localfido::ValidateLocalPassword(resolvedName, caller.sid, password, &passwordError);
 		SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
 		if (!localAccount) throw std::runtime_error("Unable to resolve the current local account.");
 		if (!passwordOk) throw std::runtime_error("Windows password validation failed (Windows error " + std::to_string(passwordError) + ").");
 
-		auto account = _store.FindAccount(sid);
+		const auto account = vault.FindAccount(sid);
 		if (!account || account->credentials.empty()) throw std::runtime_error("account has no registered credentials");
 		if (account->enforced && account->credentials.size() <= 1) throw std::runtime_error("enforced accounts must retain at least one credential");
 		const std::string credentialId = request.at("credentialId").get<std::string>();
 		if (std::none_of(account->credentials.begin(), account->credentials.end(), [&](const localfido::CredentialRecord& item) { return item.credentialId == credentialId; }))
 			throw std::runtime_error("credential is not registered for this account");
-		if (!_store.RemoveCredential(sid, credentialId, &storeError)) throw std::runtime_error("unable to remove credential");
+		if (!_store.RemoveCredential(vault, sid, credentialId, &storeError)) throw std::runtime_error("unable to remove credential");
 		response = { {"ok", true} };
 		return true;
 	}
@@ -656,15 +768,16 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		Session session;
 		std::string error;
 		if (!TakeSession(request.at("sessionId").get<std::string>(), caller, SessionKind::RemovalAuthorization, session, error)) throw std::runtime_error(error);
-		if (!VerifySessionAssertion(session, request.at("assertion"), error)) throw std::runtime_error(error);
-		if (!_store.RemoveCredential(session.targetSid, session.credentialToRemove, &storeError)) throw std::runtime_error("unable to remove credential");
+		bool counterChanged = false;
+		if (!VerifySessionAssertion(vault, session, request.at("assertion"), counterChanged, error)) throw std::runtime_error(error);
+		if (!_store.RemoveCredential(vault, session.targetSid, session.credentialToRemove, &storeError)) throw std::runtime_error("unable to remove credential");
 		response = { {"ok", true} };
 		return true;
 	}
 
-	if (operation == "set_enforcement")
+	if (operation == "set_enforcement" || operation == "prepare_policy")
 	{
-		if (!caller.isElevatedAdmin) throw std::runtime_error("administrator elevation is required");
+		if (operation == "set_enforcement" && !caller.isElevatedAdmin) throw std::runtime_error("administrator elevation is required");
 		const std::wstring sid = Convert::ToWString(request.at("sid").get<std::string>());
 		const std::wstring username = Convert::ToWString(request.at("username").get<std::string>());
 		std::wstring password = ExtractPassword(request);
@@ -676,22 +789,28 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		std::wstring resolvedName, computer, resolvedSid;
 		const bool localAccount = localfido::ResolveLocalAccount(username, resolvedName, computer, resolvedSid) && IsSameSid(sid, resolvedSid);
 		DWORD passwordError = ERROR_SUCCESS;
-		const bool passwordOk = localAccount && localfido::ValidateLocalPassword(resolvedName, password, &passwordError);
+		const bool passwordOk = localAccount && localfido::ValidateLocalPassword(resolvedName, caller.sid, password, &passwordError);
 		SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
 		if (!localAccount) throw std::runtime_error("Unable to resolve the current local account.");
 		if (!passwordOk) throw std::runtime_error("Windows password validation failed (Windows error " + std::to_string(passwordError) + ").");
 		const bool enabled = request.at("enabled").get<bool>();
-		if (enabled)
+		const bool allowFilterConflict = request.value("allowFilterConflict", false);
+		if (operation == "prepare_policy")
 		{
-			const bool allowFilterConflict = request.value("allowFilterConflict", false);
-			std::wstring conflict;
-			DWORD filterError = ERROR_SUCCESS;
-			if (HasConflictingCredentialProviderFilter(conflict, filterError) && !allowFilterConflict)
-				throw std::runtime_error("another global Credential Provider Filter is registered: " + Convert::ToString(conflict));
-			if (filterError != ERROR_SUCCESS)
-				throw std::runtime_error("unable to inspect installed Credential Provider Filters");
+			const auto account = vault.FindAccount(sid);
+			if (!account || account->enforced == enabled || (enabled && account->credentials.empty()))
+				throw std::runtime_error("unable to request this policy change");
+			Session session;
+			session.callerSid = caller.sid;
+			session.targetSid = sid;
+			session.challenge = RandomId(32);
+			session.rpId = vault.rpId;
+			session.origin = origin;
+			session.allowFilterConflict = allowFilterConflict;
+			response = PrepareApproval(session, caller, enabled ? "enable" : "disable");
+			return true;
 		}
-		if (!_store.SetEnforced(sid, enabled, &storeError)) throw std::runtime_error("unable to change enforcement policy (at least one registered key is required before enabling)");
+		ApplyPolicy(vault, sid, enabled, allowFilterConflict);
 		response = { {"ok", true} };
 		return true;
 	}

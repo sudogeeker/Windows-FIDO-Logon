@@ -7,7 +7,10 @@
 #include "LocalAccount.h"
 
 #include <Windows.h>
+#include <objbase.h>
+#include <shellapi.h>
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <thread>
@@ -105,11 +108,25 @@ namespace
 		return reinterpret_cast<HMENU>(static_cast<INT_PTR>(value));
 	}
 
-	void ClearSecret(std::wstring& value)
+	template<typename Character>
+	void ClearSecret(std::basic_string<Character>& value)
 	{
-		if (!value.empty()) SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t));
+		if (!value.empty()) SecureZeroMemory(value.data(), value.size() * sizeof(Character));
 		value.clear();
 	}
+
+	struct Secrets
+	{
+		std::wstring password, entered, confirmation;
+		std::string pin;
+		~Secrets()
+		{
+			ClearSecret(password);
+			ClearSecret(entered);
+			ClearSecret(confirmation);
+			ClearSecret(pin);
+		}
+	};
 
 	struct PromptState
 	{
@@ -259,30 +276,6 @@ namespace
 		return std::nullopt;
 	}
 
-	bool SignChallenge(HWND owner, const localfido::AuthenticationChallenge& challenge,
-		FIDODevice& device, std::string& retainedPin, FIDOSignResponse& assertion)
-	{
-		std::wstring pin;
-		if (device.HasPin() && retainedPin.empty())
-		{
-			if (!Prompt(owner, L"Security-key PIN", L"Enter the PIN for the selected USB security key:", true, pin)) return false;
-			retainedPin = Convert::ToString(pin);
-			ClearSecret(pin);
-		}
-		Progress(owner, L"Touch your security key to continue...");
-		const int status = device.Sign(challenge.request, challenge.origin, retainedPin, assertion);
-		if (status != FIDO_OK)
-		{
-			if (status == FIDO_ERR_NO_CREDENTIALS)
-			{
-				Error(owner, L"This security key has no matching Windows FIDO Logon credential for this account. Use a registered key, or add this key in the manager first.");
-			}
-			else Error(owner, L"Security-key operation failed: " + Convert::ToWString(fido_strerr(status)));
-			return false;
-		}
-		return true;
-	}
-
 	struct AppState
 	{
 		HWND window = nullptr;
@@ -305,6 +298,9 @@ namespace
 		bool busy = false;
 		bool statusLoaded = false;
 		bool closePending = false;
+		bool cancellable = false;
+		std::atomic<bool> cancelRequested{ false };
+		std::string approvalId;
 		std::thread worker;
 	};
 
@@ -339,6 +335,21 @@ namespace
 		LRESULT selectedItem;
 		explicit Operation(AppState& app) : ui(app), window(app.window), username(app.username), sid(app.sid),
 			status(app.status), selectedItem(SendMessageW(app.list, LB_GETCURSEL, 0, 0)) {}
+		bool Continue() const { return !ui.cancelRequested.load(); }
+	};
+
+	struct PendingSession
+	{
+		localfido::BrokerClient& broker;
+		std::string id;
+		~PendingSession()
+		{
+			if (!id.empty())
+			{
+				try { broker.CancelSession(id); }
+				catch (...) {}
+			}
+		}
 	};
 
 	void Progress(HWND window, const std::wstring& text)
@@ -352,23 +363,67 @@ namespace
 	void SetBusy(AppState& app, bool busy)
 	{
 		app.busy = busy;
-		EnableWindow(app.addButton, !busy && app.statusLoaded);
-		EnableWindow(app.testButton, !busy && app.statusLoaded && !app.status.credentials.empty());
-		EnableWindow(app.removeButton, !busy && app.statusLoaded && SendMessageW(app.list, LB_GETCURSEL, 0, 0) != LB_ERR);
-		EnableWindow(app.enableButton, !busy && app.statusLoaded && !app.status.enforced && !app.status.credentials.empty());
-		EnableWindow(app.disableButton, !busy && app.statusLoaded && app.status.enforced);
-		EnableWindow(app.refreshButton, !busy);
+		const bool available = !busy && app.statusLoaded && app.approvalId.empty();
+		const auto count = app.status.credentials.size();
+		const bool selected = available && static_cast<size_t>(SendMessageW(app.list, LB_GETCURSEL, 0, 0)) < count;
+		const bool lastProtected = app.status.enforced && count == 1;
+		EnableWindow(app.list, available);
+		EnableWindow(app.addButton, available && count < localfido::kMaximumCredentialsPerAccount);
+		EnableWindow(app.testButton, selected);
+		EnableWindow(app.removeButton, selected && !lastProtected);
+		EnableWindow(app.enableButton, available && !app.status.enforced && count > 0);
+		EnableWindow(app.disableButton, available && app.status.enforced);
+		EnableWindow(app.refreshButton, (!busy && app.approvalId.empty()) || (app.cancellable && !app.cancelRequested));
+		if (!busy) SetWindowTextW(app.progress, lastProtected ?
+			L"MFA requires at least one key. Add another key or disable MFA before removal." : L"");
+	}
+
+	struct UsbWait
+	{
+		Operation& app;
+		UsbWait(Operation& operation, const wchar_t* text) : app(operation)
+		{
+			OnUi(app.window, [&] {
+				app.ui.cancellable = true;
+				SetWindowTextW(app.ui.progress, text);
+				SetWindowTextW(app.ui.refreshButton, L"Cancel");
+				EnableWindow(app.ui.refreshButton, app.Continue());
+			});
+		}
+		~UsbWait()
+		{
+			OnUi(app.window, [&] {
+				app.ui.cancellable = false;
+				EnableWindow(app.ui.refreshButton, FALSE);
+				SetWindowTextW(app.ui.refreshButton, L"Refresh");
+			});
+		}
+	};
+
+	void CancelOperation(AppState& app)
+	{
+		app.cancelRequested = true;
+		EnableWindow(app.refreshButton, FALSE);
+		SetWindowTextW(app.progress, L"Cancelling USB operation...");
 	}
 
 	bool StartOperation(AppState& app, const std::function<void()>& work)
 	{
 		if (app.busy || app.closePending) return false;
+		app.cancelRequested = false;
 		SetBusy(app, true);
 		SetWindowTextW(app.progress, L"Working...");
 		try
 		{
 			app.worker = std::thread([window = app.window, work] {
 				try { work(); }
+				catch (const FIDOException& exception)
+				{
+					if (exception.getErrorCode() == FIDO_ERR_USER_ACTION_TIMEOUT)
+						Error(window, L"The security-key session expired. Please try again.");
+					else if (exception.getErrorCode() != FIDO_ERR_KEEPALIVE_CANCEL)
+						Error(window, Convert::ToWString(exception.what()));
+				}
 				catch (const std::exception& exception) { Error(window, Convert::ToWString(exception.what())); }
 				catch (...) { Error(window, L"The operation could not be completed."); }
 				PostMessageW(window, WM_OPERATION_DONE, 0, 0);
@@ -443,77 +498,180 @@ namespace
 			SetControlFont(control, app.uiFont);
 	}
 
-	bool Refresh(Operation& app)
+	std::wstring KeyDescription(const localfido::CredentialRecord& item, size_t index)
+	{
+		return L"#" + std::to_wstring(index + 1) + L"  " + Convert::ToWString(item.createdAt) + L"  [" +
+			Convert::ToWString(item.credentialId.substr(0, 12)) + L"]  " + Convert::ToWString(item.label);
+	}
+
+	void ClearStatus(AppState& app)
+	{
+		app.status = {};
+		app.statusLoaded = false;
+		SendMessageW(app.list, LB_RESETCONTENT, 0, 0);
+		SetWindowTextW(app.subtitle, L"MFA status unknown. Refresh to retry.");
+		SetBusy(app, app.busy);
+	}
+
+	bool Refresh(Operation& app, bool reportError = true)
 	{
 		Progress(app.window, L"Reading account status...");
 		std::wstring error;
 		if (!app.broker.GetStatus(app.sid, app.status, error))
 		{
-			OnUi(app.window, [&] { app.ui.statusLoaded = false; SetWindowTextW(app.ui.subtitle, L"Account status unavailable"); });
-			Error(app.window, error); return false;
+			OnUi(app.window, [&] { ClearStatus(app.ui); });
+			if (reportError) Error(app.window, error);
+			return false;
 		}
+		bool populated = false;
 		OnUi(app.window, [&] {
 			app.ui.status = app.status;
-			app.ui.statusLoaded = true;
 			SendMessageW(app.ui.list, LB_RESETCONTENT, 0, 0);
-			for (const auto& item : app.status.credentials)
+			for (size_t index = 0; index < app.status.credentials.size(); ++index)
 			{
-				std::wstring line = Convert::ToWString(item.label) + L"  [" + Convert::ToWString(item.aaguid) + L"]";
-				SendMessageW(app.ui.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
+				const auto line = KeyDescription(app.status.credentials[index], index);
+				if (SendMessageW(app.ui.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str())) != static_cast<LRESULT>(index))
+				{
+					ClearStatus(app.ui);
+					return;
+				}
 			}
-			const std::wstring summary = L"Signed in as " + app.username + L"  |  " +
+			populated = app.ui.statusLoaded = true;
+			if (app.status.credentials.size() == 1) SendMessageW(app.ui.list, LB_SETCURSEL, 0, 0);
+			const auto enrollment = app.status.found ?
 				std::to_wstring(app.status.credentials.size()) + (app.status.credentials.size() == 1 ? L" registered key" : L" registered keys") +
-				(app.status.enforced ? L"  |  MFA enabled" : L"  |  MFA disabled");
+				(app.status.enforced ? L"  |  MFA enabled" : L"  |  MFA disabled") : L"Not enrolled on this computer";
+			const std::wstring summary = L"Managing local account " + app.username + L"  |  " + enrollment;
 			SetWindowTextW(app.ui.subtitle, summary.c_str());
 			SetWindowTextW(app.window, L"Windows FIDO Logon");
 			InvalidateRect(app.window, nullptr, TRUE);
 		});
+		if (!populated && reportError) Error(app.window, L"Unable to display the registered keys. Refresh to retry.");
+		return populated;
+	}
+
+	bool RequestElevation(Operation& app, localfido::ManagementApproval& approval, std::wstring& password)
+	{
+		approval.username = app.username;
+		approval.sid = app.sid;
+		std::wstring error;
+		const bool prepared = app.broker.PrepareApproval(approval, password, error);
+		ClearSecret(password);
+		if (!prepared) { Error(app.window, error); return false; }
+		PendingSession pending{ app.broker, approval.id };
+		if (!app.Continue()) return false;
+		std::wstring path(32768, L'\0');
+		const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+		if (!length || length >= path.size()) throw std::runtime_error("Unable to locate the Manager.");
+		path.resize(length);
+		const auto directory = path.substr(0, path.find_last_of(L'\\'));
+		const auto arguments = L"--approve " + Convert::ToWString(approval.id);
+		Progress(app.window, L"Waiting for administrator approval...");
+		SHELLEXECUTEINFOW launch{};
+		launch.cbSize = sizeof(launch);
+		launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+		launch.hwnd = app.window;
+		launch.lpVerb = L"runas";
+		launch.lpFile = path.c_str();
+		launch.lpDirectory = directory.c_str();
+		launch.lpParameters = arguments.c_str();
+		launch.nShow = SW_SHOWNORMAL;
+		const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+		if (FAILED(initialized)) throw std::runtime_error("Unable to initialize administrator approval.");
+		const BOOL launched = ShellExecuteExW(&launch);
+		const DWORD launchError = launched ? ERROR_SUCCESS : GetLastError();
+		CoUninitialize();
+		if (!launched || !launch.hProcess)
+		{
+			if (launchError != ERROR_CANCELLED) Error(app.window, L"Unable to request administrator approval.");
+			return false;
+		}
+		DWORD wait = WAIT_TIMEOUT;
+		const auto deadline = GetTickCount64() + 2 * localfido::kSessionLifetimeMs + 15000;
+		while (app.Continue() && wait == WAIT_TIMEOUT && GetTickCount64() < deadline)
+			wait = WaitForSingleObject(launch.hProcess, 200);
+		CloseHandle(launch.hProcess);
+		if (wait != WAIT_OBJECT_0 && app.Continue()) Error(app.window, L"Unable to check the approval result. Refresh before retrying.");
+		return app.Continue() && Refresh(app);
+	}
+
+	std::vector<FIDODevice> FindDevices(Operation& app)
+	{
+		UsbWait wait(app, L"Finding USB security keys...");
+		return FIDODevice::GetDevices(false, [&] { return app.Continue(); });
+	}
+
+	bool OfferUsbApproval(Operation& app)
+	{
+		return ShowMessage(app.window,
+			L"No compatible USB key is accessible. Windows may restrict direct USB access. If your key is connected, "
+			L"request administrator approval for this operation on " + app.username + L"'s account?",
+			L"USB security-key access", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+	}
+
+	bool ReadPin(HWND owner, bool create, Secrets& secrets)
+	{
+		if (create)
+		{
+			if (!Prompt(owner, L"Set security-key PIN", L"Enter a new PIN for this key:", true, secrets.entered) ||
+				!Prompt(owner, L"Confirm security-key PIN", L"Enter the same new PIN again:", true, secrets.confirmation)) return false;
+			if (secrets.entered != secrets.confirmation) { Error(owner, L"The PIN values did not match."); return false; }
+			ClearSecret(secrets.confirmation);
+		}
+		else if (!Prompt(owner, L"Security-key PIN", L"Enter the PIN for the selected USB security key:", true, secrets.entered))
+			return false;
+		secrets.pin = Convert::ToString(secrets.entered);
+		ClearSecret(secrets.entered);
+		if (secrets.pin.empty()) { Error(owner, L"A non-empty PIN is required."); return false; }
 		return true;
 	}
 
-	bool AddKey(Operation& app)
+	bool AddKey(Operation& app, const localfido::ManagementApproval* approval = nullptr)
 	{
-		std::wstring password, label;
-		if (!Prompt(app.window, L"Authorize enrollment", L"Enter your current Windows password:", true, password)) return false;
-		if (!Prompt(app.window, L"Name security key", L"Enter a label for this security key:", false, label)) { ClearSecret(password); return false; }
-		localfido::RegistrationChallenge registration;
-		std::wstring error;
-		Progress(app.window, L"Authorizing enrollment...");
-		if (!app.broker.BeginRegistration(app.sid, app.username, password, Convert::ToString(label), registration, error))
+		Secrets secrets;
+		std::wstring label;
+		if (approval) label = Convert::ToWString(approval->label);
+		else if (!Prompt(app.window, L"Name security key", L"Enter a label for this security key:", false, label)) return false;
+		auto devices = FindDevices(app);
+		if (!app.Continue()) return false;
+		const bool elevate = devices.empty() && !approval && !localfido::IsCurrentProcessElevated();
+		std::optional<size_t> selected;
+		if (elevate)
 		{
-			ClearSecret(password); Error(app.window, error); return false;
-		}
-		ClearSecret(password);
-
-		Progress(app.window, L"Finding USB security keys...");
-		auto devices = FIDODevice::GetDevices();
-		auto selected = ChooseDevice(app.window, devices, L"Choose the new key to register.");
-		if (!selected) return false;
-		FIDODevice& device = devices[*selected];
-		std::string pin;
-		if (!device.HasPin())
-		{
-			std::wstring first, second;
-			if (!Prompt(app.window, L"Set security-key PIN", L"This key needs a PIN for user verification. Enter a new PIN:", true, first) ||
-				!Prompt(app.window, L"Confirm security-key PIN", L"Enter the same new PIN again:", true, second))
-			{
-				ClearSecret(first); ClearSecret(second); return false;
-			}
-			if (first != second) { ClearSecret(first); ClearSecret(second); Error(app.window, L"The PIN values did not match."); return false; }
-			pin = Convert::ToString(first);
-			try { device.SetPin(pin); }
-			catch (const std::exception& exception) { ClearSecret(first); ClearSecret(second); SecureZeroMemory(pin.data(), pin.size()); Error(app.window, Convert::ToWString(exception.what())); return false; }
-			ClearSecret(first); ClearSecret(second);
+			if (!OfferUsbApproval(app)) return false;
 		}
 		else
 		{
-			std::wstring entered;
-			if (!Prompt(app.window, L"Security-key PIN", L"Enter the PIN for the new USB security key:", true, entered)) return false;
-			pin = Convert::ToString(entered);
-			ClearSecret(entered);
+			selected = ChooseDevice(app.window, devices, L"Choose the new key to register.");
+			if (!selected || !ReadPin(app.window, !devices[*selected].HasPin(), secrets)) return false;
+		}
+		if (!approval && !Prompt(app.window, L"Authorize enrollment", L"Enter the Windows password for " + app.username + L":",
+			true, secrets.password)) return false;
+		if (elevate)
+		{
+			localfido::ManagementApproval pending;
+			pending.action = "register";
+			pending.label = Convert::ToString(label);
+			return RequestElevation(app, pending, secrets.password);
+		}
+		FIDODevice& device = devices[*selected];
+		localfido::RegistrationChallenge registration;
+		std::wstring error;
+		Progress(app.window, L"Authorizing enrollment...");
+		const bool authorized = approval ? app.broker.Approve(*approval, error, &registration) :
+			app.broker.BeginRegistration(app.sid, app.username, secrets.password, Convert::ToString(label), registration, error);
+		ClearSecret(secrets.password);
+		if (!authorized) { Error(app.window, error); return false; }
+		PendingSession pending{ app.broker, registration.sessionId };
+		if (!app.Continue()) return false;
+		if (!device.HasPin())
+		{
+			Progress(app.window, L"Setting security-key PIN...");
+			device.SetPin(secrets.pin, "", registration.deadlineMs);
 		}
 
 		FIDORegistrationRequest request;
+		request.deadlineMs = registration.deadlineMs;
 		request.rpId = registration.rpId;
 		request.rpName = "Windows FIDO Logon";
 		request.userName = Convert::ToString(app.username);
@@ -525,41 +683,76 @@ namespace
 		request.excludeCredentials = registration.excludeCredentials;
 		request.residentKey = true;
 		request.userVerification = true;
-		try
+		std::optional<FIDORegistrationResponse> created;
 		{
-			Progress(app.window, L"Touch the new security key to register it...");
-			auto created = device.Register(request, registration.origin, pin);
-			if (!created) throw std::runtime_error("The authenticator did not return a credential.");
-			if (!app.broker.CommitRegistration(registration.sessionId, Convert::ToString(label), created->attestationObject,
-				created->clientDataJSON, error)) throw std::runtime_error(Convert::ToString(error));
+			UsbWait wait(app, L"Touch the new security key to register it...");
+			created = device.Register(request, registration.origin, secrets.pin, [&] { return app.Continue(); });
 		}
-		catch (const std::exception& exception)
+		ClearSecret(secrets.pin);
+		if (!created) throw std::runtime_error("The authenticator did not return a credential.");
+		Progress(app.window, L"Saving the credential...");
+		const bool committed = app.broker.CommitRegistration(registration.sessionId, Convert::ToString(label),
+			created->attestationObject, created->clientDataJSON, error);
+		pending.id.clear();
+		if (!committed)
 		{
-			if (!pin.empty()) SecureZeroMemory(pin.data(), pin.size());
-			Error(app.window, Convert::ToWString(exception.what()));
-			return false;
+			const bool refreshed = Refresh(app, false);
+			if (!refreshed || std::none_of(app.status.credentials.begin(), app.status.credentials.end(),
+				[&](const auto& record) { return record.credentialId == created->credentialId; }))
+			{
+				Error(app.window, error + L"\r\n\r\nThe key created a credential, but enrollment could not be confirmed. "
+					L"Refresh and check the key before trying again.");
+				return false;
+			}
 		}
-		if (!pin.empty()) SecureZeroMemory(pin.data(), pin.size());
 		ShowMessage(app.window, L"Security key registered.", L"Windows FIDO Logon", MB_OK | MB_ICONINFORMATION);
-		return Refresh(app);
+		return !committed || Refresh(app);
 	}
 
-	bool TestKey(Operation& app)
+	bool TestKey(Operation& app, const localfido::ManagementApproval* approval = nullptr)
 	{
+		const auto index = static_cast<size_t>(app.selectedItem);
+		if (index >= app.status.credentials.size()) { Error(app.window, L"Select a registered key to test."); return false; }
+		const auto& record = app.status.credentials[index];
+		const auto description = KeyDescription(record, index);
+		auto devices = FindDevices(app);
+		if (!app.Continue()) return false;
+		Secrets secrets;
+		if (devices.empty() && !approval && !localfido::IsCurrentProcessElevated())
+		{
+			if (!OfferUsbApproval(app)) return false;
+			localfido::ManagementApproval pending;
+			pending.action = "test";
+			pending.credentialId = record.credentialId;
+			return RequestElevation(app, pending, secrets.password);
+		}
+		auto selected = ChooseDevice(app.window, devices, L"Choose the USB key for " + description);
+		if (!selected) return false;
+		auto& device = devices[*selected];
+		if (device.HasPin() && !ReadPin(app.window, false, secrets)) return false;
 		localfido::AuthenticationChallenge challenge;
 		std::wstring error;
-		if (!app.broker.BeginTest(app.sid, challenge, error)) { Error(app.window, error); return false; }
-		Progress(app.window, L"Finding registered USB security keys...");
-		auto devices = FIDODevice::GetDevices();
-		auto selected = ChooseDevice(app.window, devices, L"Choose a registered key to test.");
-		if (!selected) return false;
-		std::string pin;
+		const bool started = approval ? app.broker.Approve(*approval, error, nullptr, &challenge) :
+			app.broker.BeginTest(app.sid, challenge, error, record.credentialId);
+		if (!started) { Error(app.window, error); return false; }
+		PendingSession pending{ app.broker, challenge.sessionId };
 		FIDOSignResponse assertion;
-		const bool signedOk = SignChallenge(app.window, challenge, devices[*selected], pin, assertion);
-		if (!pin.empty()) SecureZeroMemory(pin.data(), pin.size());
-		if (!signedOk) return false;
+		int result = FIDO_OK;
+		{
+			UsbWait wait(app, L"Touch the selected security key to test it...");
+			result = device.Sign(challenge.request, challenge.origin, secrets.pin, assertion, [&] { return app.Continue(); });
+		}
+		ClearSecret(secrets.pin);
+		if (!app.Continue() || result == FIDO_ERR_KEEPALIVE_CANCEL) return false;
+		if (result != FIDO_OK && result != FIDO_ERR_NO_CREDENTIALS) throw FIDOException(result);
+		if (result != FIDO_OK || assertion.assertions.size() != 1 || assertion.assertions.front().credentialid != record.credentialId)
+		{
+			Error(app.window, L"The USB key does not match the selected credential:\r\n" + description);
+			return false;
+		}
+		pending.id.clear();
 		if (!app.broker.FinishAuthentication(challenge.sessionId, assertion, error)) { Error(app.window, error); return false; }
-		ShowMessage(app.window, L"The security key is registered and valid.", L"Windows FIDO Logon", MB_OK | MB_ICONINFORMATION);
+		ShowMessage(app.window, L"Verified security key:\r\n" + description, L"Windows FIDO Logon", MB_OK | MB_ICONINFORMATION);
 		return Refresh(app);
 	}
 
@@ -570,15 +763,14 @@ namespace
 		{
 			Error(app.window, L"Select a security key to remove."); return false;
 		}
-		std::wstring password;
-		if (!Prompt(app.window, L"Authorize removal", L"Enter your current Windows password:", true, password)) return false;
+		if (app.status.enforced && app.status.credentials.size() == 1) return false;
+		Secrets secrets;
+		if (!Prompt(app.window, L"Authorize removal", L"Enter your current Windows password:", true, secrets.password)) return false;
 		std::wstring error;
-		if (!app.broker.RemoveCredentialWithPassword(app.sid, app.username, password,
-			app.status.credentials[static_cast<size_t>(selectedItem)].credentialId, error))
-		{
-			ClearSecret(password); Error(app.window, error); return false;
-		}
-		ClearSecret(password);
+		const bool removed = app.broker.RemoveCredentialWithPassword(app.sid, app.username, secrets.password,
+			app.status.credentials[static_cast<size_t>(selectedItem)].credentialId, error);
+		ClearSecret(secrets.password);
+		if (!removed) { Error(app.window, error); Refresh(app, false); return false; }
 		return Refresh(app);
 	}
 
@@ -610,20 +802,75 @@ namespace
 				allowFilterConflict = true;
 			}
 		}
-		std::wstring password;
+		Secrets secrets;
 		if (!Prompt(app.window, enabled ? L"Authorize MFA enablement" : L"Authorize MFA disablement",
-			L"Enter your current Windows password:", true, password)) return;
+			L"Enter the Windows password for " + app.username + L":", true, secrets.password)) return;
 		Progress(app.window, enabled ? L"Enabling MFA..." : L"Disabling MFA...");
+		if (!localfido::IsCurrentProcessElevated())
+		{
+			localfido::ManagementApproval approval;
+			approval.action = enabled ? "enable" : "disable";
+			approval.allowFilterConflict = allowFilterConflict;
+			RequestElevation(app, approval, secrets.password);
+			return;
+		}
 		std::wstring error;
-		const bool changed = app.broker.SetEnforcement(app.sid, app.username, password, enabled, error, allowFilterConflict);
-		ClearSecret(password);
-		if (!changed) { Error(app.window, error); return; }
+		const bool changed = app.broker.SetEnforcement(app.sid, app.username, secrets.password, enabled, error, allowFilterConflict);
+		ClearSecret(secrets.password);
+		if (!changed) { Error(app.window, error); Refresh(app, false); return; }
 		Refresh(app);
+	}
+
+	void ApproveOperation(Operation& app)
+	{
+		std::wstring error;
+		localfido::ManagementApproval approval;
+		if (!app.broker.DescribeApproval(app.ui.approvalId, approval, error)) { Error(app.window, error); return; }
+		app.sid = approval.sid;
+		app.username = approval.username;
+		if (!Refresh(app)) return;
+		std::wstring action;
+		if (approval.action == "enable") action = L"Enable MFA";
+		else if (approval.action == "disable") action = L"Disable MFA";
+		else if (approval.action == "register") action = L"Register a USB key";
+		else if (approval.action == "test") action = L"Test a registered USB key";
+		else { Error(app.window, L"Unsupported approval request."); return; }
+		std::wstring question = action + L" for this local account?\r\n\r\nAccount: " + app.username + L"\r\nSID: " + app.sid;
+		if (approval.action == "test")
+		{
+			const auto selected = std::find_if(app.status.credentials.begin(), app.status.credentials.end(),
+				[&](const auto& item) { return item.credentialId == approval.credentialId; });
+			if (selected == app.status.credentials.end()) { Error(app.window, L"The selected key is no longer registered."); return; }
+			app.selectedItem = selected - app.status.credentials.begin();
+			question += L"\r\nKey: " + KeyDescription(*selected, static_cast<size_t>(app.selectedItem));
+		}
+		if (approval.action == "register") question += L"\r\nKey label: " + Convert::ToWString(approval.label);
+		if (approval.action == "enable")
+		{
+			if (approval.credentialCount == 1) question += L"\r\n\r\nOnly one key is registered. Losing it could lock out this user.";
+			const auto conflict = FindConflictingFilter();
+			if (conflict)
+			{
+				if (!approval.allowFilterConflict) { Error(app.window, L"Filter configuration changed. Request approval again."); return; }
+				question += L"\r\n\r\nAnother filter may hide sign-in tiles: " + conflict->name + L" " + conflict->clsid;
+			}
+			else approval.allowFilterConflict = false;
+		}
+		if (ShowMessage(app.window, question, L"Administrator approval", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+			return;
+		if (approval.action == "register") AddKey(app, &approval);
+		else if (approval.action == "test") TestKey(app, &approval);
+		else if (!app.broker.Approve(approval, error)) Error(app.window, error);
 	}
 
 	void DispatchCommand(AppState& app, int id)
 	{
-		if (app.busy || app.closePending) return;
+		if (app.busy && app.cancellable && id == IDC_REFRESH)
+		{
+			CancelOperation(app);
+			return;
+		}
+		if (app.busy || app.closePending || !app.approvalId.empty()) return;
 		HWND button = GetDlgItem(app.window, id);
 		if (!button || !IsWindowEnabled(button)) return;
 		auto operation = std::make_shared<Operation>(app);
@@ -656,12 +903,17 @@ namespace
 			return 0;
 		case WM_OPERATION_DONE:
 			if (app->worker.joinable()) app->worker.join();
+			app->cancellable = false;
 			SetBusy(*app, false);
-			SetWindowTextW(app->progress, L"");
-			if (app->closePending) DestroyWindow(window);
+			if (app->closePending || !app->approvalId.empty()) DestroyWindow(window);
 			return 0;
 		case WM_INITIAL_REFRESH:
-			DispatchCommand(*app, IDC_REFRESH);
+			if (app->approvalId.empty()) DispatchCommand(*app, IDC_REFRESH);
+			else
+			{
+				auto operation = std::make_shared<Operation>(*app);
+				if (!StartOperation(*app, [operation] { ApproveOperation(*operation); })) DestroyWindow(window);
+			}
 			return 0;
 		case WM_CREATE:
 		{
@@ -669,7 +921,7 @@ namespace
 			app->list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
 				0, 0, 0, 0, window, ControlId(IDC_KEYS), nullptr, nullptr);
 			app->addButton = CreateWindowW(L"BUTTON", L"Add key", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_NOTIFY, 0, 0, 0, 0, window, ControlId(IDC_ADD_KEY), nullptr, nullptr);
-			app->testButton = CreateWindowW(L"BUTTON", L"Test key", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_NOTIFY, 0, 0, 0, 0, window, ControlId(IDC_TEST_KEY), nullptr, nullptr);
+			app->testButton = CreateWindowW(L"BUTTON", L"Test selected key", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_NOTIFY, 0, 0, 0, 0, window, ControlId(IDC_TEST_KEY), nullptr, nullptr);
 			app->removeButton = CreateWindowW(L"BUTTON", L"Remove", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_NOTIFY, 0, 0, 0, 0, window, ControlId(IDC_REMOVE_KEY), nullptr, nullptr);
 			app->enableButton = CreateWindowW(L"BUTTON", L"Enable MFA", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_NOTIFY, 0, 0, 0, 0, window, ControlId(IDC_ENABLE), nullptr, nullptr);
 			app->disableButton = CreateWindowW(L"BUTTON", L"Disable MFA", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_NOTIFY, 0, 0, 0, 0, window, ControlId(IDC_DISABLE), nullptr, nullptr);
@@ -747,6 +999,7 @@ namespace
 			if (app->busy)
 			{
 				app->closePending = true;
+				CancelOperation(*app);
 				SetWindowTextW(app->progress, L"Closing after the current operation finishes...");
 				return 0;
 			}
@@ -776,20 +1029,25 @@ namespace
 	}
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show)
 {
-	if (!localfido::IsCurrentProcessElevated())
-	{
-		Error(nullptr, L"Windows FIDO Logon Manager must be run as administrator.");
-		return 1;
-	}
-
 	AppState app;
-	DWORD errorCode = ERROR_SUCCESS;
-	if (!localfido::GetCurrentProcessUser(app.username, app.sid, &errorCode))
+	const std::wstring command = arguments ? arguments : L"";
+	if (!command.empty())
 	{
-		Error(nullptr, L"Unable to identify the current Windows account.");
-		return 1;
+		const std::wstring prefix = L"--approve ";
+		if (command.compare(0, prefix.size(), prefix) != 0 || !localfido::IsCurrentProcessElevated()) return 1;
+		app.approvalId = Convert::ToString(command.substr(prefix.size()));
+		if (Convert::Base64URLDecode(app.approvalId).size() != 24) return 1;
+	}
+	else
+	{
+		std::wstring computer;
+		if (!localfido::GetCurrentProcessUser(app.username, app.sid) || !localfido::ResolveLocalSid(app.sid, app.username, computer))
+		{
+			Error(nullptr, L"Windows FIDO Logon Manager requires a local Windows account.");
+			return 1;
+		}
 	}
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	WNDCLASSW cls{};

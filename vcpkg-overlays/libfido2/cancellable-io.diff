@@ -14,12 +14,13 @@ diff --git a/src/fido.h b/src/fido.h
 diff --git a/src/fido/types.h b/src/fido/types.h
 --- a/src/fido/types.h
 +++ b/src/fido/types.h
-@@ -345,6 +345,8 @@
+@@ -345,6 +345,9 @@
  	uint64_t	      maxmsgsize; /* max message size */
  	int		      timeout_ms; /* read timeout in ms */
  	fido_blob_t	      puat;       /* client-controlled PUAT */
 +	int                 (*cancel_callback)(void *); /* WFL cancellation */
 +	void                 *cancel_context;
++	int                  receiving_credential;
  } fido_dev_t;
  
  #else
@@ -40,10 +41,26 @@ diff --git a/src/dev.c b/src/dev.c
  int
  fido_dev_cancel(fido_dev_t *dev)
  {
+diff --git a/src/cred.c b/src/cred.c
+--- a/src/cred.c
++++ b/src/cred.c
+@@ -147,8 +147,10 @@
+ 		goto fail;
+ 	}
+ 
+-	if ((reply_len = fido_rx(dev, CTAP_CMD_CBOR, reply, FIDO_MAXMSG_CRED,
+-	    ms)) < 0) {
++	dev->receiving_credential = 1;
++	reply_len = fido_rx(dev, CTAP_CMD_CBOR, reply, FIDO_MAXMSG_CRED, ms);
++	dev->receiving_credential = 0;
++	if (reply_len < 0) {
+ 		fido_log_debug("%s: fido_rx", __func__);
+ 		r = FIDO_ERR_RX;
+ 		goto fail;
 diff --git a/src/io.c b/src/io.c
 --- a/src/io.c
 +++ b/src/io.c
-@@ -188,11 +188,31 @@
+@@ -188,11 +188,33 @@
  	if (fido_time_now(&ts) != 0)
  		return (-1);
  
@@ -60,7 +77,7 @@ diff --git a/src/io.c b/src/io.c
 +	for (;;) {
 +		int wait_ms = *ms;
 +		if (d->cancel_callback != NULL) {
-+			if (d->cancel_callback(d->cancel_context))
++			if (!d->receiving_credential && d->cancel_callback(d->cancel_context))
 +				return (-1);
 +			if (wait_ms < 0 || wait_ms > 100)
 +				wait_ms = 100;
@@ -70,6 +87,8 @@ diff --git a/src/io.c b/src/io.c
 +		if (fido_time_delta(&ts, ms) != 0)
 +			return (-1);
 +		if (d->cancel_callback != NULL &&
++		    (!d->receiving_credential || n <= 0 || fp->cid != d->cid ||
++		    fp->body.init.cmd == (CTAP_FRAME_INIT | CTAP_KEEPALIVE)) &&
 +		    d->cancel_callback(d->cancel_context))
 +			return (-1);
 +		if (n != 0 || d->cancel_callback == NULL || *ms == 0)

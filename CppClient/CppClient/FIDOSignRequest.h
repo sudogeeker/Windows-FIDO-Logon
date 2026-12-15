@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,7 @@ struct FIDOSignRequest
 	std::string transactionId;
 	std::string message;
 	int timeout = 0;
+	uint64_t deadlineMs = 0;
 
 	FIDOSignRequest() = default;
 

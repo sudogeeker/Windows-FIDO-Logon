@@ -31,17 +31,21 @@
     </Property>
     <Condition Message="Windows FIDO Logon requires 64-bit Windows 10 or Windows 11.">Installed OR WINDOWSMAJORVERSION = &quot;#10&quot;</Condition>
     <Condition Message="Administrator privileges are required.">Privileged</Condition>
-    <Condition Message="MFA is enabled. Disable MFA in Windows FIDO Logon Manager before installing, updating, or uninstalling.">
-      MFAFILTERENABLED &lt;&gt; &quot;#1&quot;
+    <Condition Message="MFA is enabled or its state is unavailable. Confirm MFA is disabled in Windows FIDO Logon Manager before maintenance.">
+      MFAFILTERENABLED = &quot;#0&quot; OR (NOT MFAFILTERENABLED AND NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT UPGRADINGPRODUCTCODE)
     </Condition>
     <CustomAction Id="BlockMfaEnabledMaintenance"
-                  Error="MFA is enabled. Disable MFA in Windows FIDO Logon Manager before installing, updating, or uninstalling." />
+                  Error="MFA is enabled or its state is unavailable. Confirm MFA is disabled in Windows FIDO Logon Manager before maintenance." />
+    <Binary Id="MaintenanceBroker" SourceFile="$(var.BrokerService.TargetPath)" />
+    <CustomAction Id="ValidateMaintenance" BinaryKey="MaintenanceBroker" ExeCommand="--validate-maintenance"
+                  Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="InitializeVault" FileKey="BrokerExe" ExeCommand="--initialize-vault"
                   Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
-      <Custom Action="InitializeVault" Before="StartServices">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
+      <Custom Action="ValidateMaintenance" After="StopServices">Installed OR WIX_UPGRADE_DETECTED OR UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="InitializeVault" Before="StartServices">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="BlockMfaEnabledMaintenance" Before="InstallValidate">
-        MFAFILTERENABLED = &quot;#1&quot;
+        NOT (MFAFILTERENABLED = &quot;#0&quot; OR (NOT MFAFILTERENABLED AND NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT UPGRADINGPRODUCTCODE))
       </Custom>
     </InstallExecuteSequence>
 
@@ -140,6 +144,7 @@
             <RemoveFile Id="RemoveVault" Name="credentials.dat" On="uninstall" />
             <RemoveFile Id="RemoveVaultBackup" Name="credentials.dat.bak" On="uninstall" />
             <RemoveFile Id="RemoveVaultTemporary" Name="credentials.dat.tmp" On="uninstall" />
+            <RemoveFile Id="RemoveVaultRollback" Name="credentials.dat.rollback" On="uninstall" />
             <RemoveFolder Id="RemoveDataFolder" On="uninstall" />
             <RemoveRegistryKey Root="HKLM" Key="SOFTWARE\WindowsFidoLogon" Action="removeOnUninstall" />
           </Component>

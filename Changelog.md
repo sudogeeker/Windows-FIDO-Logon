@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.6 (unreleased)
+
+- Block maintenance unless the registry and primary vault agree that MFA is off. Report Broker readiness only after account reconciliation and pipe creation.
+- Share one deadline across USB operations and reserve time for the Broker. Allow cancellation in Manager and reconcile uncertain enrollment results.
+- Run Manager as the original user. Bind elevated approvals to the original account and requested action. Test the selected credential, protect the last enforced key, and show unknown status on read failures.
+- Fit full-size accounts in Broker responses, reject oversized encrypted vaults, reuse validated snapshots, and release CBOR map references.
+- Add isolated Broker lifecycle, Filter, packed-attestation, USB cancellation and UI regression tests. Check release file versions and support comparing installed binaries to the tested build.
+
 ## 1.0.5
 
 - Regenerate logo assets from key.svg with transparent backgrounds and 17 icon sizes; keep the LogonUI sign-in option on a white background and render it at its native size.

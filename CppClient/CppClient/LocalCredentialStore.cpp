@@ -56,11 +56,14 @@ namespace
 		localfido::CredentialRecord result;
 		result.credentialId = value.at("credentialId").get<std::string>();
 		result.cosePublicKey = value.at("cosePublicKey").get<std::string>();
-		result.algorithm = value.value("algorithm", localfido::kEs256Algorithm);
+		if (!value.at("algorithm").is_number_integer() || value.at("algorithm") != localfido::kEs256Algorithm ||
+			!value.at("signCount").is_number_unsigned() || value.at("signCount") > UINT32_MAX)
+			throw std::runtime_error("Invalid credential algorithm or counter");
+		result.algorithm = value.at("algorithm").get<int>();
 		result.aaguid = value.value("aaguid", "");
 		result.label = value.value("label", "Security key");
 		result.createdAt = value.value("createdAt", "");
-		result.signCount = value.value("signCount", 0u);
+		result.signCount = value.at("signCount").get<uint32_t>();
 		return result;
 	}
 
@@ -80,6 +83,7 @@ namespace
 		}
 		return {
 			{"schemaVersion", vault.schemaVersion},
+			{"revision", vault.revision},
 			{"machineId", vault.machineId},
 			{"rpId", vault.rpId},
 			{"accounts", accounts}
@@ -89,16 +93,21 @@ namespace
 	localfido::Vault VaultFromJson(const json& value)
 	{
 		localfido::Vault vault;
-		vault.schemaVersion = value.at("schemaVersion").get<int>();
-		if (vault.schemaVersion != localfido::kSchemaVersion) throw std::runtime_error("Unsupported credential vault schema");
+		if (!value.at("schemaVersion").is_number_unsigned() || value.at("schemaVersion") != localfido::kSchemaVersion)
+			throw std::runtime_error("Unsupported credential vault schema");
+		if (value.contains("revision") && !value.at("revision").is_number_unsigned())
+			throw std::runtime_error("Invalid credential vault revision");
+		vault.revision = value.value("revision", uint64_t{ 0 });
 		vault.machineId = value.at("machineId").get<std::string>();
 		vault.rpId = value.at("rpId").get<std::string>();
+		if (!value.at("accounts").is_array()) throw std::runtime_error("Invalid account list");
 		for (const auto& item : value.at("accounts"))
 		{
 			localfido::AccountRecord account;
 			account.sid = Convert::ToWString(item.at("sid").get<std::string>());
 			account.username = Convert::ToWString(item.value("username", ""));
-			account.enforced = item.value("enforced", false);
+			account.enforced = item.at("enforced").get<bool>();
+			if (!item.at("credentials").is_array()) throw std::runtime_error("Invalid credential list");
 			for (const auto& credential : item.at("credentials")) account.credentials.push_back(CredentialFromJson(credential));
 			vault.accounts.push_back(std::move(account));
 		}
@@ -115,8 +124,9 @@ namespace
 		std::set<std::wstring> accountSids;
 		for (const auto& account : vault.accounts)
 		{
-			if (account.sid.empty() || account.sid.size() > 184 || account.username.size() > 256 ||
-				account.credentials.size() > 64 || (account.enforced && account.credentials.empty())) return false;
+			if (account.sid.empty() || account.sid.size() > 184 || account.sid.find(L'\0') != std::wstring::npos ||
+				account.username.size() > 256 || account.username.find(L'\0') != std::wstring::npos ||
+				account.credentials.size() > localfido::kMaximumCredentialsPerAccount || (account.enforced && account.credentials.empty())) return false;
 			PSID parsedSid = nullptr;
 			const bool sidValid = ConvertStringSidToSidW(account.sid.c_str(), &parsedSid) && IsValidSid(parsedSid);
 			if (parsedSid) LocalFree(parsedSid);
@@ -131,9 +141,9 @@ namespace
 				const auto credentialId = Convert::Base64URLDecode(credential.credentialId);
 				const auto coseKey = Convert::Base64URLDecode(credential.cosePublicKey);
 				const auto aaguid = Convert::Base64URLDecode(credential.aaguid);
-				if (credential.algorithm != localfido::kEs256Algorithm || credentialId.empty() || credentialId.size() > 1024 ||
+				if (credential.algorithm != localfido::kEs256Algorithm || credentialId.empty() || credentialId.size() > localfido::kMaximumCredentialIdBytes ||
 					coseKey.empty() || coseKey.size() > 1024 || aaguid.size() != 16 || credential.label.empty() ||
-					credential.label.size() > 128 || credential.createdAt.size() > 64 ||
+					credential.label.size() > localfido::kMaximumLabelBytes || credential.createdAt.size() > localfido::kMaximumTimestampBytes ||
 					!credentialIds.insert(credential.credentialId).second) return false;
 				if (std::any_of(credential.label.begin(), credential.label.end(), [](const unsigned char value)
 					{ return value < 0x20 || value == 0x7f; })) return false;
@@ -183,23 +193,7 @@ bool localfido::LocalCredentialStore::EnsureStoreDirectory(DWORD* error)
 		if (error) *error = result;
 		return false;
 	}
-	PSECURITY_DESCRIPTOR descriptor = nullptr;
-	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-		L"O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FR;;;BA)", SDDL_REVISION_1, &descriptor, nullptr))
-	{
-		if (error) *error = GetLastError();
-		return false;
-	}
-	const BOOL secured = SetFileSecurityW(directory.c_str(), OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
-		DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor);
-	const DWORD securityError = secured ? ERROR_SUCCESS : GetLastError();
-	LocalFree(descriptor);
-	if (!secured)
-	{
-		if (error) *error = securityError;
-		return false;
-	}
-	return true;
+	return SecureDirectory(directory, error);
 }
 
 bool localfido::LocalCredentialStore::ReadProtectedFile(const std::wstring& path, std::string& plaintext, DWORD* error)
@@ -212,7 +206,7 @@ bool localfido::LocalCredentialStore::ReadProtectedFile(const std::wstring& path
 		return false;
 	}
 	LARGE_INTEGER size{};
-	if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 4 * 1024 * 1024)
+	if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > kMaximumVaultBytes)
 	{
 		if (error) *error = ERROR_FILE_INVALID;
 		CloseHandle(file);
@@ -242,8 +236,13 @@ bool localfido::LocalCredentialStore::ReadProtectedFile(const std::wstring& path
 	return true;
 }
 
-bool localfido::LocalCredentialStore::WriteProtectedFile(const std::wstring& path, const std::string& plaintext, DWORD disposition, DWORD* error)
+bool localfido::LocalCredentialStore::WriteProtectedFile(const std::wstring& path, const std::string& plaintext, DWORD* error)
 {
+	if (plaintext.size() > kMaximumVaultBytes)
+	{
+		if (error) *error = ERROR_FILE_TOO_LARGE;
+		return false;
+	}
 	DATA_BLOB input{ static_cast<DWORD>(plaintext.size()), reinterpret_cast<BYTE*>(const_cast<char*>(plaintext.data())) };
 	DATA_BLOB output{};
 	if (!CryptProtectData(&input, L"Windows FIDO Logon credential vault", nullptr, nullptr, nullptr,
@@ -253,23 +252,16 @@ bool localfido::LocalCredentialStore::WriteProtectedFile(const std::wstring& pat
 		return false;
 	}
 
-	PSECURITY_DESCRIPTOR descriptor = nullptr;
-	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-		L"O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;BA)", SDDL_REVISION_1, &descriptor, nullptr))
+	if (output.cbData > kMaximumVaultBytes)
 	{
-		if (error) *error = GetLastError();
 		SecureZeroMemory(output.pbData, output.cbData);
 		LocalFree(output.pbData);
+		if (error) *error = ERROR_FILE_TOO_LARGE;
 		return false;
 	}
-	SECURITY_ATTRIBUTES attributes{ sizeof(attributes), descriptor, FALSE };
-	HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &attributes, disposition,
-		FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, nullptr);
-	const DWORD openError = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-	LocalFree(descriptor);
+	HANDLE file = CreateVaultFile(path, error);
 	if (file == INVALID_HANDLE_VALUE)
 	{
-		if (error) *error = openError;
 		SecureZeroMemory(output.pbData, output.cbData);
 		LocalFree(output.pbData);
 		return false;
@@ -283,7 +275,7 @@ bool localfido::LocalCredentialStore::WriteProtectedFile(const std::wstring& pat
 	CloseHandle(file);
 	SecureZeroMemory(output.pbData, output.cbData);
 	LocalFree(output.pbData);
-	if (!ok && disposition == CREATE_NEW) DeleteFileW(path.c_str());
+	if (!ok) DeleteFileW(path.c_str());
 	return ok;
 }
 
@@ -314,7 +306,7 @@ bool localfido::LocalCredentialStore::ReadVault(Vault& vault, DWORD* error)
 	return false;
 }
 
-bool localfido::LocalCredentialStore::Save(const Vault& vault, DWORD* error)
+bool localfido::LocalCredentialStore::Save(Vault& vault, DWORD* error)
 {
 	std::lock_guard<std::mutex> lock(_mutex);
 	if (!IsVaultValid(vault))
@@ -324,24 +316,31 @@ bool localfido::LocalCredentialStore::Save(const Vault& vault, DWORD* error)
 	}
 	Vault previousVault;
 	if (!ReadVault(previousVault, error)) return false;
+	if (previousVault.machineId != vault.machineId || previousVault.revision != vault.revision || vault.revision == UINT64_MAX)
+	{
+		if (error) *error = ERROR_REVISION_MISMATCH;
+		return false;
+	}
 	if (!EnsureStoreDirectory(error)) return false;
 	const std::wstring temporary = _path + L".tmp";
 	const std::wstring backup = _path + L".bak";
+	const std::wstring rollback = _path + L".rollback";
 	DeleteFileW(temporary.c_str());
-	if (!CopyFileW(_path.c_str(), temporary.c_str(), TRUE) ||
-		!MoveFileExW(temporary.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+	auto replacement = VaultToJson(vault);
+	replacement["revision"] = vault.revision + 1;
+	std::string plaintext = replacement.dump();
+	const bool written = WriteProtectedFile(temporary, plaintext, error);
+	SecureZeroMemory(plaintext.data(), plaintext.size());
+	if (!written) return false;
+	DeleteFileW(rollback.c_str());
+	if (!CopyFileW(_path.c_str(), rollback.c_str(), TRUE) ||
+		!MoveFileExW(rollback.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 	{
 		if (error) *error = GetLastError();
+		DeleteFileW(rollback.c_str());
 		DeleteFileW(temporary.c_str());
 		return false;
 	}
-	std::string plaintext = VaultToJson(vault).dump();
-	if (!WriteProtectedFile(temporary, plaintext, CREATE_ALWAYS, error))
-	{
-		SecureZeroMemory(plaintext.data(), plaintext.size());
-		return false;
-	}
-	SecureZeroMemory(plaintext.data(), plaintext.size());
 	const bool hasEnforcedAccounts = std::any_of(vault.accounts.begin(), vault.accounts.end(),
 		[](const AccountRecord& account) { return account.enforced; });
 	// Publish an enforcing registry policy before the vault that depends on it.
@@ -374,7 +373,29 @@ bool localfido::LocalCredentialStore::Save(const Vault& vault, DWORD* error)
 		if (error) *error = policyError;
 		return false;
 	}
+	++vault.revision;
 	return true;
+}
+
+DWORD localfido::LocalCredentialStore::ValidateMaintenance()
+{
+	if (RegistryReader::FilterEnabled() != false) return ERROR_INVALID_STATE;
+	HKEY key = nullptr;
+	const auto opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, CONFIG_REGISTRY_PATH, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+	if (opened != ERROR_SUCCESS) return opened;
+	wchar_t sids[2]{};
+	DWORD type = 0, bytes = sizeof(sids);
+	const auto queried = RegQueryValueExW(key, ENFORCED_SIDS_REGISTRY_VALUE, nullptr, &type,
+		reinterpret_cast<BYTE*>(sids), &bytes);
+	RegCloseKey(key);
+	if (queried != ERROR_SUCCESS || type != REG_MULTI_SZ || bytes != sizeof(sids) || sids[0] || sids[1])
+		return ERROR_INVALID_STATE;
+	Vault vault;
+	DWORD error = ERROR_SUCCESS;
+	if (!Load(vault, &error)) return error ? error : ERROR_INVALID_DATA;
+	for (const auto& account : vault.accounts)
+		if (account.enforced) return ERROR_INVALID_STATE;
+	return ERROR_SUCCESS;
 }
 
 DWORD localfido::LocalCredentialStore::InitializeForInstall()
@@ -398,33 +419,20 @@ DWORD localfido::LocalCredentialStore::InitializeForInstall()
 	vault.machineId = GenerateHexId();
 	if (vault.machineId.empty()) return ERROR_GEN_FAILURE;
 	vault.rpId = "wfl-" + vault.machineId + ".login.local";
-	return WriteProtectedFile(_path, VaultToJson(vault).dump(), CREATE_NEW, &error) ? ERROR_SUCCESS : error;
+	return WriteProtectedFile(_path, VaultToJson(vault).dump(), &error) ? ERROR_SUCCESS : error;
 }
 
-std::optional<localfido::AccountRecord> localfido::LocalCredentialStore::FindAccount(const std::wstring& sid, DWORD* error)
+localfido::AccountRecord* localfido::Vault::FindAccount(const std::wstring& sid)
 {
-	Vault vault;
-	if (!Load(vault, error)) return std::nullopt;
-	const auto it = std::find_if(vault.accounts.begin(), vault.accounts.end(), [&](const AccountRecord& item) { return _wcsicmp(item.sid.c_str(), sid.c_str()) == 0; });
-	if (it == vault.accounts.end()) return std::nullopt;
-	return *it;
+	const auto it = std::find_if(accounts.begin(), accounts.end(),
+		[&](const AccountRecord& item) { return item.sid.size() == sid.size() && _wcsicmp(item.sid.c_str(), sid.c_str()) == 0; });
+	return it == accounts.end() ? nullptr : &*it;
 }
 
-bool localfido::LocalCredentialStore::UpsertAccount(const AccountRecord& account, DWORD* error)
+bool localfido::LocalCredentialStore::RemoveCredential(Vault& vault, const std::wstring& sid, const std::string& credentialId, DWORD* error)
 {
-	Vault vault;
-	if (!Load(vault, error)) return false;
-	const auto it = std::find_if(vault.accounts.begin(), vault.accounts.end(), [&](const AccountRecord& item) { return _wcsicmp(item.sid.c_str(), account.sid.c_str()) == 0; });
-	if (it == vault.accounts.end()) vault.accounts.push_back(account); else *it = account;
-	return Save(vault, error);
-}
-
-bool localfido::LocalCredentialStore::RemoveCredential(const std::wstring& sid, const std::string& credentialId, DWORD* error)
-{
-	Vault vault;
-	if (!Load(vault, error)) return false;
-	const auto account = std::find_if(vault.accounts.begin(), vault.accounts.end(), [&](const AccountRecord& item) { return _wcsicmp(item.sid.c_str(), sid.c_str()) == 0; });
-	if (account == vault.accounts.end())
+	auto account = vault.FindAccount(sid);
+	if (!account)
 	{
 		if (error) *error = ERROR_NOT_FOUND;
 		return false;
@@ -444,12 +452,10 @@ bool localfido::LocalCredentialStore::RemoveCredential(const std::wstring& sid, 
 	return Save(vault, error);
 }
 
-bool localfido::LocalCredentialStore::SetEnforced(const std::wstring& sid, bool enforced, DWORD* error)
+bool localfido::LocalCredentialStore::SetEnforced(Vault& vault, const std::wstring& sid, bool enforced, DWORD* error)
 {
-	Vault vault;
-	if (!Load(vault, error)) return false;
-	const auto account = std::find_if(vault.accounts.begin(), vault.accounts.end(), [&](const AccountRecord& item) { return _wcsicmp(item.sid.c_str(), sid.c_str()) == 0; });
-	if (account == vault.accounts.end() || (enforced && account->credentials.empty()))
+	auto account = vault.FindAccount(sid);
+	if (!account || (enforced && account->credentials.empty()))
 	{
 		if (error) *error = ERROR_INVALID_STATE;
 		return false;
@@ -458,7 +464,7 @@ bool localfido::LocalCredentialStore::SetEnforced(const std::wstring& sid, bool 
 	return Save(vault, error);
 }
 
-bool localfido::LocalCredentialStore::RefreshLocalAccounts(DWORD* error)
+bool localfido::LocalCredentialStore::RefreshLocalAccounts(DWORD* error, Vault* snapshot)
 {
 	Vault vault;
 	if (!Load(vault, error)) return false;
@@ -485,7 +491,10 @@ bool localfido::LocalCredentialStore::RefreshLocalAccounts(DWORD* error)
 		}
 		++it;
 	}
-	return changed ? Save(vault, error) : SynchronizeEnforcedRegistry(vault, error);
+	const bool synchronized = changed ? Save(vault, error) : SynchronizeEnforcedRegistry(vault, error);
+	if (!synchronized) return false;
+	if (snapshot) *snapshot = std::move(vault);
+	return true;
 }
 
 std::vector<std::wstring> localfido::LocalCredentialStore::ReadEnforcedSids()
@@ -505,7 +514,7 @@ bool localfido::LocalCredentialStore::SynchronizeEnforcedRegistry(const Vault& v
 	HKEY key = nullptr;
 	DWORD disposition = 0;
 	const LONG openResult = RegCreateKeyExW(HKEY_LOCAL_MACHINE, CONFIG_REGISTRY_PATH, 0, nullptr, 0,
-		KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key, &disposition);
+		KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key, &disposition);
 	if (openResult != ERROR_SUCCESS)
 	{
 		if (error) *error = openResult;
@@ -522,11 +531,18 @@ bool localfido::LocalCredentialStore::SynchronizeEnforcedRegistry(const Vault& v
 	}
 	multi.push_back(L'\0');
 	if (multi.size() == 1) multi.push_back(L'\0');
-	LONG result = RegSetValueExW(key, ENFORCED_SIDS_REGISTRY_VALUE, 0, REG_MULTI_SZ,
-		reinterpret_cast<const BYTE*>(multi.data()), static_cast<DWORD>(multi.size() * sizeof(wchar_t)));
-	if (result == ERROR_SUCCESS)
+	const DWORD bytes = static_cast<DWORD>(multi.size() * sizeof(wchar_t));
+	std::vector<wchar_t> current(multi.size());
+	DWORD currentBytes = bytes;
+	DWORD type = 0;
+	LONG result = RegQueryValueExW(key, ENFORCED_SIDS_REGISTRY_VALUE, nullptr, &type,
+		reinterpret_cast<BYTE*>(current.data()), &currentBytes);
+	if (result != ERROR_SUCCESS || type != REG_MULTI_SZ || currentBytes != bytes || current != multi)
+		result = RegSetValueExW(key, ENFORCED_SIDS_REGISTRY_VALUE, 0, REG_MULTI_SZ,
+			reinterpret_cast<const BYTE*>(multi.data()), bytes);
+	const DWORD enabled = enforcedCount > 0 ? 1 : 0;
+	if (result == ERROR_SUCCESS && RegistryReader::FilterEnabled() != (enabled != 0))
 	{
-		const DWORD enabled = enforcedCount > 0 ? 1 : 0;
 		result = RegSetValueExW(key, L"enable_filter", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&enabled), sizeof(enabled));
 	}
 	RegCloseKey(key);

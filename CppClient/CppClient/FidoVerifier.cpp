@@ -168,7 +168,7 @@ namespace
 		}
 		const size_t idLength = (static_cast<size_t>(authData[53]) << 8) | authData[54];
 		const size_t coseOffset = 55 + idLength;
-		if (idLength == 0 || idLength > 1024 || coseOffset >= authData.size())
+		if (idLength == 0 || idLength > localfido::kMaximumCredentialIdBytes || coseOffset >= authData.size())
 		{
 			error = "invalid attested credential length";
 			return false;

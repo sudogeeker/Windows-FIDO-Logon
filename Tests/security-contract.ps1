@@ -75,7 +75,7 @@ $broker = Get-Content -LiteralPath (Join-Path $root 'BrokerService\BrokerService
 $registrationStart = $broker.IndexOf('if (operation == "begin_registration")')
 $registrationEnd = $broker.IndexOf('if (operation == "begin_remove")', $registrationStart)
 $registrationFlow = $broker.Substring($registrationStart, $registrationEnd - $registrationStart)
-foreach ($required in @('IsSameSid(caller.sid, sid)', 'ValidateLocalPassword', 'if (!passwordOk)', 'SessionKind::Registration', 'VerifyRegistration', 'kMaximumCredentialsPerAccount', '_store.Save(current)')) {
+foreach ($required in @('IsSameSid(caller.sid, sid)', 'ValidateLocalPassword', 'if (!passwordOk)', 'SessionKind::Registration', 'VerifyRegistration', 'kMaximumCredentialsPerAccount', '_store.Save(vault,')) {
     if (-not $registrationFlow.Contains($required)) { throw "Password-authorized registration contract missing: $required" }
 }
 foreach ($forbidden in @('RegistrationAuthorization', 'RegistrationProof', 'VerifyAssertion', 'CreateAuthChallenge', 'authorize_registration', 'finish_registration')) {
@@ -104,17 +104,15 @@ if ($credential -notmatch '(?s)SelectByTouch.*?_selectedDevice\s*=\s*selected.*?
 }
 if ($broker -notmatch 'localfido::IsWindowsGenericFilter') { throw 'Broker must use shared built-in Filter recognition.' }
 
-$filter = Get-Content -LiteralPath (Join-Path $root 'CredentialProviderFilter\CCredentialProviderFilter.cpp') -Raw
-foreach ($required in @('allowed[index] = FALSE', 'never restore TRUE')) {
-    if ($filter -notmatch [regex]::Escape($required)) { throw "Credential Provider Filter deny-only contract missing: $required" }
-}
-foreach ($required in @('FilterEnabled().value_or(true)', 'isOurProvider != useFidoProvider')) {
+$filter = (Get-Content -LiteralPath (Join-Path $root 'CredentialProviderFilter\CCredentialProviderFilter.cpp') -Raw) +
+    (Get-Content -LiteralPath (Join-Path $root 'CredentialProviderFilter\FilterPolicy.h') -Raw)
+foreach ($required in @('allowed[index] = FALSE', 'RegistryReader::FilterEnabled', 'readPolicy().value_or(true)', 'isOurProvider != useFidoProvider')) {
     if ($filter -notmatch [regex]::Escape($required)) { throw "Credential Provider enablement filter contract missing: $required" }
 }
 if ($filter -match 'allowed\[index\]\s*=\s*IsEqualGUID') { throw 'Credential Provider Filter must not overwrite shared allow decisions' }
 
 $client = Get-Content -LiteralPath (Join-Path $root 'CppClient\CppClient\BrokerClient.cpp') -Raw
-foreach ($required in @('GetNamedPipeServerProcessId', 'WinLocalSystemSid')) {
+foreach ($required in @('GetNamedPipeServerProcessId', 'WinLocalSystemSid', 'IsRunningSystemBroker', 'SECURITY_IDENTIFICATION', 'QueryServiceStatusEx')) {
     if ($client -notmatch $required) { throw "Broker client trust contract missing: $required" }
 }
 if ($client -notmatch '(?s)SetEnforcement.*?"password".*?ClearJsonSecret\(request, "password"\)') {
@@ -127,9 +125,10 @@ $accounts = Get-Content -LiteralPath (Join-Path $root 'CppClient\CppClient\Local
 foreach ($required in @('SpecialAccounts\\UserList', 'UF_ACCOUNTDISABLE', 'UF_NORMAL_ACCOUNT')) {
     if ($accounts -notmatch [regex]::Escape($required)) { throw "Local account visibility contract missing: $required" }
 }
-$store = Get-Content -LiteralPath (Join-Path $root 'CppClient\CppClient\LocalCredentialStore.cpp') -Raw
-foreach ($required in @('O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FR;;;BA)', 'OWNER_SECURITY_INFORMATION', 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;BA)')) {
-    if ($store -notmatch [regex]::Escape($required)) { throw "Credential-vault SYSTEM ownership contract missing: $required" }
+$security = Get-Content -LiteralPath (Join-Path $root 'CppClient\CppClient\BrokerSecurity.cpp') -Raw
+foreach ($required in @('O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FR;;;BA)', 'OWNER_SECURITY_INFORMATION', 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;BA)',
+        'LogonUserW', 'LOGON32_LOGON_NETWORK', 'GetTokenInformation(token, TokenUser', 'EqualSid(expected')) {
+    if ($security -notmatch [regex]::Escape($required)) { throw "Broker OS security contract missing: $required" }
 }
 $manager = Get-Content -LiteralPath (Join-Path $root 'Manager\main.cpp') -Raw
 foreach ($required in @('BeginDeferWindowPos', 'SWP_NOCOPYBITS', 'RDW_ALLCHILDREN', 'RDW_UPDATENOW')) {
@@ -160,12 +159,43 @@ foreach ($required in @('BuildProjectReferences=false', '-BuildDirectory $buildD
 }
 
 $installer = Get-Content -LiteralPath (Join-Path $root 'WiXSetup\Product.wxs') -Raw
-foreach ($required in @('Schedule="afterInstallExecute"', 'AllowSameVersionUpgrades="yes"', 'NeverOverwrite="yes"', 'ARPPRODUCTICON', 'ARPNOREPAIR', 'WindowsFidoLogonBroker', 'SafeBoot\Minimal', 'MFAFILTERENABLED', 'Secure="yes"', 'MFAFILTERENABLED &lt;&gt; &quot;#1&quot;', 'BlockMfaEnabledMaintenance', 'Before="InstallValidate"', 'PermissionEx Sddl=', 'FirstFailureActionType="restart"', 'ForceDeleteOnUninstall="yes"')) {
+foreach ($required in @('Schedule="afterInstallExecute"', 'AllowSameVersionUpgrades="yes"', 'NeverOverwrite="yes"', 'ARPPRODUCTICON', 'ARPNOREPAIR', 'WindowsFidoLogonBroker', 'SafeBoot\Minimal', 'MFAFILTERENABLED', 'Secure="yes"', 'MFAFILTERENABLED = &quot;#0&quot;', 'BlockMfaEnabledMaintenance', 'Before="InstallValidate"', 'ValidateMaintenance', '--validate-maintenance', 'After="StopServices"', 'PermissionEx Sddl=', 'FirstFailureActionType="restart"', 'ForceDeleteOnUninstall="yes"')) {
     if ($installer -notmatch [regex]::Escape($required)) { throw "Installer safety contract missing: $required" }
 }
 
-$providerGuid = 'A95D1C6B-8D9C-4E0F-A60D-CA6B569E28AD'
-$filterGuid = '54B25B17-C7AE-4C2B-B3C4-E3B29A73D9B1'
+function Read-CompiledGuid([string]$header, [string]$symbol) {
+    $content = Get-Content -LiteralPath (Join-Path $root $header) -Raw
+    $declarations = [regex]::Matches($content, "DEFINE_GUID\(\s*$symbol\s*,([^)]+)\)")
+    if ($declarations.Count -ne 1) { throw "Missing or duplicate $symbol in $header" }
+    $parts = @([regex]::Matches($declarations[0].Groups[1].Value, '0x[0-9a-fA-F]+') |
+        ForEach-Object { [Convert]::ToUInt32($_.Value.Substring(2), 16) })
+    if ($parts.Count -ne 11) { throw "Invalid GUID for $symbol in $header" }
+    return [guid]::ParseExact(('{0:X8}{1:X4}{2:X4}{3:X2}{4:X2}{5:X2}{6:X2}{7:X2}{8:X2}{9:X2}{10:X2}' -f $parts), 'N')
+}
+$providerGuid = Read-CompiledGuid 'CredentialProvider\guid.h' 'CLSID_CSample'
+$filterGuid = Read-CompiledGuid 'CredentialProviderFilter\guid.h' 'CLSID_CSample'
 if ($providerGuid -eq $filterGuid) { throw 'Provider and Filter GUIDs must differ' }
+if ($providerGuid -ne (Read-CompiledGuid 'CredentialProviderFilter\guid.h' 'CLSID_WINDOWS_FIDO_LOGON')) {
+    throw 'The Filter targets the wrong Credential Provider.'
+}
+$config = Get-Content -LiteralPath (Join-Path $root 'WiXSetup\Config.wxi') -Raw
+foreach ($entry in @{ ProviderRegistryGUID = $providerGuid; ProviderFilterRegistryGUID = $filterGuid }.GetEnumerator()) {
+    $definition = [regex]::Match($config, ('define\s+' + $entry.Key + '\s*=\s*"([^"]+)"'))
+    if (-not $definition.Success -or [guid]$definition.Groups[1].Value -ne $entry.Value -or
+        -not $installer.Contains('$(var.' + $entry.Key + ')')) { throw "Installer CLSID mismatch for $($entry.Key)" }
+}
+foreach ($component in @($manager, $broker)) {
+    if ($component -notmatch [regex]::Escape($filterGuid.ToString('B'))) { throw 'Filter conflict detection uses the wrong CLSID.' }
+}
+$managerManifest = Get-Content -LiteralPath (Join-Path $root 'Manager\app.manifest') -Raw
+if ($managerManifest -notmatch 'requestedExecutionLevel level="asInvoker"' -or
+    $manager -notmatch 'ShellExecuteExW' -or $manager -notmatch 'DescribeApproval') { throw 'Manager must preserve the original account across elevation.' }
+foreach ($required in @('SessionKind::Approval', 'if (!caller.isElevatedAdmin)', 'pending->second.desktopSession != caller.desktopSession',
+    'session.selectedCredential != assertion.assertions.front().credentialid', 'session.expiresAtMs', 'if (ready) ready()')) {
+    if (-not $broker.Contains($required)) { throw "Broker session contract missing: $required" }
+}
+if ($broker -notmatch '(?s)RefreshLocalAccounts\(&startupError\).*?CreateNamedPipeW\(.*?if \(pipe == INVALID_HANDLE_VALUE\).*?if \(ready\) ready\(\)') {
+    throw 'Broker must not signal readiness before the vault and pipe are ready.'
+}
 
 Write-Host 'Security contract checks passed.' -ForegroundColor Green

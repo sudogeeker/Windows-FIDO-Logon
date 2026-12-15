@@ -1,6 +1,6 @@
 # Windows FIDO Logon
 
-Windows FIDO Logon is a local-only Windows 10/11 x64 Credential Provider for local SAM accounts. An enforced account must complete both its normal Windows password and an assertion from any registered USB FIDO2 security key. The Windows password is never stored and is sent only to Windows LSA after the local FIDO assertion succeeds.
+Windows FIDO Logon is a local-only Windows 10/11 x64 Credential Provider for local SAM accounts. For enforced sign-in and unlock, the provider submits the Windows password to LSA only after the local Broker verifies an assertion from a registered USB FIDO2 security key. Separately, Manager sends the account password to the local Broker for Windows validation when adding or removing a key or changing MFA policy. The product does not persist passwords or PINs.
 
 There is no server, HTTP client, OTP, Push, telemetry, update checker, remote realm, domain-account flow, or offline server cache in the runtime. The only IPC endpoint is the versioned local named pipe `\\.\pipe\WindowsFidoLogon.Broker.v1`.
 
@@ -10,9 +10,15 @@ There is no server, HTTP client, OTP, Push, telemetry, update checker, remote re
 - `WindowsFidoLogonBroker`: LocalSystem service that owns challenges, SID authorization, signature counters, policy, and atomic vault writes.
 - `WindowsFidoLogonCredentialProvider`: Local Logon/Unlock password flow with fail-closed FIDO MFA for enforced SIDs.
 - `WindowsFidoLogonFilter`: Shows only the Windows FIDO Logon tile for local Logon/Unlock while at least one SID is enforced, and hides the Windows FIDO Logon tile when enforcement is disabled.
-- `WindowsFidoLogonManager`: Post-login UI for adding, testing, listing, and removing keys, and for elevated policy changes.
+- `WindowsFidoLogonManager`: Post-login UI for managing the current local user's keys and requesting MFA policy changes.
 
 Read [architecture](doc/architecture.md), [security boundary](doc/security-model.md), and the [test plan](doc/test-plan.md) before deploying it.
+
+## Managing keys
+
+Open Manager normally as the local user whose keys you want to manage. Do not start it as another account. Policy changes require administrator approval. If Windows blocks direct USB access, Manager can also request approval for a single registration or test. The approval window shows the original account, SID and action even when another administrator supplies UAC credentials.
+
+Select a record and click **Test selected key** to check that exact credential. During USB waits, **Refresh** becomes **Cancel**. If the key has already returned a new credential, Manager attempts to finish saving it. If the result is uncertain, refresh and check the key before retrying. An unknown MFA status is not a disabled policy. Before repair, upgrade or removal, disable MFA for all protected accounts and follow the [maintenance checks](doc/release.md#installer-identity-and-upgrades).
 
 ## Build
 
@@ -31,7 +37,7 @@ For a verified local package, run:
 
 The script restores the pinned vcpkg graph, builds all projects with the static CRT and Control Flow Guard, runs verifier and source-contract tests, checks PE imports/ASLR/DEP/CFG, builds the MSI, audits its tables, and writes the MSI plus SHA-256 file to `dist`. A source-hash-pinned overlay builds libfido2 1.17.0 with Windows Hello, PC/SC, and NFC disabled; all runtime dependencies use `x64-windows-static`, so the Credential Provider, Broker, and Manager do not ship writable-directory dependency DLLs.
 
-GitHub Actions runs the same path for pushes and pull requests. A tag such as `v1.0.0` must match `versioning/version.h`, `vcpkg.json`, and `WiXSetup/Config.wxi`. Tagged releases publish the tested MSI and checksum without requiring a signing certificate; the workflow also creates a GitHub artifact provenance attestation. See [release process](doc/release.md).
+GitHub Actions runs the same path for pushes and pull requests. A tag such as `v1.0.6` must match `versioning/version.h`, `vcpkg.json`, `WiXSetup/Config.wxi`, and the Manager manifest. Tagged releases publish the tested MSI and checksum without requiring a signing certificate; the workflow also creates a GitHub artifact provenance attestation. See [release process](doc/release.md).
 
 Current CI releases are not Authenticode-signed and Windows may show an unknown-publisher warning. Do not install them or enable enforced MFA on a real account until you have verified the checksum/provenance and the binaries pass the hardware and recovery tests in `doc/test-plan.md`. Enabling requires at least one registered USB key; the Manager shows an explicit lockout warning when only one key is present. There is deliberately no password-only fallback, recovery code, or emergency administrator path.
 

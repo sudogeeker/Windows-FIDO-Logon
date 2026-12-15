@@ -239,16 +239,3 @@ bool localfido::IsLocalSystemSid(const std::wstring& sidString)
 {
 	return _wcsicmp(sidString.c_str(), L"S-1-5-18") == 0;
 }
-
-bool localfido::ValidateLocalPassword(const std::wstring& username, const std::wstring& password, DWORD* error)
-{
-	HANDLE token = nullptr;
-	const std::wstring computerName = ComputerName();
-	const BOOL ok = LogonUserW(
-		username.c_str(), computerName.c_str(), password.c_str(),
-		LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, &token);
-	const DWORD lastError = ok ? ERROR_SUCCESS : GetLastError();
-	if (token) CloseHandle(token);
-	if (error) *error = lastError;
-	return ok == TRUE;
-}

@@ -16,13 +16,27 @@ namespace localfido
 		std::vector<CredentialRecord> credentials;
 	};
 
+	struct ManagementApproval
+	{
+		std::string id, action, label, credentialId;
+		std::wstring sid, username;
+		size_t credentialCount = 0;
+		bool allowFilterConflict = false;
+	};
+
 	class BrokerClient
 	{
 	public:
 		bool GetStatus(const std::wstring& sid, AccountStatus& status, std::wstring& error);
 		bool BeginAuthentication(const std::wstring& sid, AuthenticationChallenge& challenge, std::wstring& error);
-		bool BeginTest(const std::wstring& sid, AuthenticationChallenge& challenge, std::wstring& error);
+		bool BeginTest(const std::wstring& sid, AuthenticationChallenge& challenge, std::wstring& error,
+			const std::string& credentialId = {});
 		bool FinishAuthentication(const std::string& sessionId, const FIDOSignResponse& response, std::wstring& error);
+		void CancelSession(const std::string& sessionId);
+		bool PrepareApproval(ManagementApproval& approval, const std::wstring& password, std::wstring& error);
+		bool DescribeApproval(const std::string& id, ManagementApproval& approval, std::wstring& error);
+		bool Approve(const ManagementApproval& approval, std::wstring& error,
+			RegistrationChallenge* registration = nullptr, AuthenticationChallenge* test = nullptr);
 
 		bool BeginRegistration(
 			const std::wstring& sid,

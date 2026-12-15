@@ -129,6 +129,31 @@ namespace
 		SetBusy(app, false);
 		Require(!IsWindowEnabled(app.enableButton) && !IsWindowEnabled(app.disableButton), "invalid policy actions enabled");
 		Require(!IsWindowEnabled(app.testButton) && !IsWindowEnabled(app.removeButton), "empty key actions enabled");
+		app.status.enforced = true;
+		app.status.credentials.resize(1);
+		app.status.credentials.front().credentialId = "first";
+		SendMessageW(app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Backup"));
+		SetBusy(app, false);
+		Require(!IsWindowEnabled(app.testButton), "test accepted an unselected credential");
+		SendMessageW(app.list, LB_SETCURSEL, 0, 0);
+		SetBusy(app, false);
+		Require(IsWindowEnabled(app.testButton) && !IsWindowEnabled(app.removeButton) &&
+			GetWindowTextLengthW(app.progress) > 0, "last protected key removal was not explained and blocked");
+		app.status.credentials.push_back(app.status.credentials.front());
+		app.status.credentials.back().credentialId = "second";
+		SendMessageW(app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Backup"));
+		SendMessageW(app.list, LB_SETCURSEL, 1, 0);
+		SetBusy(app, false);
+		Require(IsWindowEnabled(app.removeButton) && Operation(app).selectedItem == 1 &&
+			KeyDescription(app.status.credentials[0], 0) != KeyDescription(app.status.credentials[1], 1),
+			"same-label keys cannot be distinguished");
+		ClearStatus(app);
+		Require(!app.statusLoaded && app.status.credentials.empty() && SendMessageW(app.list, LB_GETCOUNT, 0, 0) == 0 &&
+			!IsWindowEnabled(app.addButton) && !IsWindowEnabled(app.disableButton) && IsWindowEnabled(app.refreshButton),
+			"status failure left stale keys or actions available");
+		app.statusLoaded = true;
+		SetBusy(app, false);
+		Require(IsWindowEnabled(app.addButton), "status recovery left enrollment disabled");
 		for (int height : { 520, 560, 800 })
 		{
 			SetWindowPos(window, nullptr, 0, 0, Scale(window, 680), Scale(window, height), SWP_NOMOVE | SWP_NOZORDER);
@@ -165,12 +190,21 @@ namespace
 		releaseWorker = true;
 		PumpUntil([&] { return !app.busy; });
 		Require(uiCalled && IsWindowEnabled(app.refreshButton), "UI completion did not restore controls");
+		Operation operation(app);
+		Require(StartOperation(app, [&] {
+			UsbWait wait(operation, L"Waiting for a test key");
+			while (operation.Continue()) Sleep(5);
+		}), "USB worker failed to start");
+		PumpUntil([&] { return app.cancellable && IsWindowEnabled(app.refreshButton); });
+		SendMessageW(window, WM_COMMAND, MAKEWPARAM(IDC_REFRESH, BN_CLICKED), reinterpret_cast<LPARAM>(app.refreshButton));
+		PumpUntil([&] { return !app.busy; });
+		Require(app.cancelRequested && !app.cancellable && IsWindowEnabled(app.refreshButton), "USB cancellation did not restore controls");
 		bool promptAccepted = true;
 		std::wstring secret;
 		SetTimer(window, 8, 10, CancelTestPrompt);
 		Require(StartOperation(app, [&] { promptAccepted = Prompt(window, L"Test PIN", L"Cancel this test prompt", true, secret); }), "prompt worker failed");
 		PumpUntil([&] { return !app.busy; });
-		Require(promptOnUi, "prompt created on worker");
+		Require(promptOnUi && !app.cancelRequested, "prompt thread or cancellation reset failed");
 		Require(promptFits, "prompt controls overlap or clip");
 		Require(!promptAccepted && IsWindowEnabled(window), "cancel failed to restore owner");
 		SetTimer(window, 9, 10, AcceptTestPrompt);
@@ -184,7 +218,7 @@ namespace
 			Progress(window, L"Late update");
 		}), "close-test worker failed");
 		SendMessageW(window, WM_CLOSE, 0, 0);
-		Require(IsWindow(window) && app.closePending, "owner destroyed while worker uses it");
+		Require(IsWindow(window) && app.closePending && app.cancelRequested, "close did not request cancellation and defer destruction");
 		releaseWorker = true;
 		PumpUntil([&] { return !IsWindow(window); });
 		Require(!app.worker.joinable(), "worker not joined on close");

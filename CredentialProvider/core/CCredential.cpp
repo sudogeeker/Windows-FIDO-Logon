@@ -298,6 +298,15 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 		return false;
 	};
 	if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+	auto expired = [&]()
+	{
+		if (!_challenge || !_challenge->request.deadlineMs || GetTickCount64() < _challenge->request.deadlineMs) return false;
+		ResetMfa();
+		SetMode(Mode::USERNAME_PASSWORD);
+		SetStatus(UiText(UiTextId::KeyVerificationExpired), query);
+		return true;
+	};
+	if (expired()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 	if (_configuration->mode == Mode::CHANGE_PASSWORD)
 		return _passwordChangeAuthorized ? S_OK : E_ACCESSDENIED;
 	if (_configuration->credential.username.empty() || _configuration->credential.password.empty())
@@ -348,7 +357,11 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 			return S_OK;
 		}
 		_challenge = std::move(challenge);
-		_devices = FIDODevice::GetDevices(false);
+		_devices = FIDODevice::GetDevices(false, [query] {
+			return !query || query->QueryContinue() == S_OK;
+		}, _challenge->request.deadlineMs);
+		if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+		if (expired()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 		if (_devices.empty())
 		{
 			ResetMfa();
@@ -362,13 +375,14 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 			const int selectionStatus = FIDODevice::SelectByTouch(_devices, selected, [query]()
 			{
 				return !query || query->QueryContinue() == S_OK;
-			});
+			}, _challenge->request.deadlineMs);
 			if (selectionStatus == FIDO_ERR_KEEPALIVE_CANCEL)
 			{
 				FullReset();
 				return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 			}
 			if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+			if (expired()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 			if (selectionStatus != FIDO_OK)
 			{
 				ResetMfa();
@@ -415,6 +429,7 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	}
 	if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+	if (expired()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 	if (fidoStatus != FIDO_OK)
 	{
 		ResetMfa();

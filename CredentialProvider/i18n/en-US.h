@@ -27,6 +27,7 @@ namespace i18n
 		L"Touch your security key.",
 		L"Security key verification failed.",
 		L"Security-key verification could not be completed.",
+		L"Security-key verification timed out. Please try again.",
 		L"Signing in…",
 		L"Unable to complete the password change.",
 		L"Your Windows password must be changed.",

@@ -16,8 +16,8 @@ namespace
 		g_status.dwCurrentState = state;
 		g_status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
 		g_status.dwWin32ExitCode = error;
-		g_status.dwCheckPoint = 0;
-		g_status.dwWaitHint = 0;
+		g_status.dwCheckPoint = state == SERVICE_START_PENDING ? 1 : 0;
+		g_status.dwWaitHint = state == SERVICE_START_PENDING ? 30000 : 0;
 		if (g_statusHandle) SetServiceStatus(g_statusHandle, &g_status);
 	}
 
@@ -27,9 +27,6 @@ namespace
 		{
 			SetState(SERVICE_STOP_PENDING);
 			SetEvent(g_stopEvent);
-			// Wake the blocking ConnectNamedPipe call so the service can stop promptly.
-			HANDLE wake = CreateFileW(localfido::kBrokerPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-			if (wake != INVALID_HANDLE_VALUE) CloseHandle(wake);
 		}
 		return NO_ERROR;
 	}
@@ -38,11 +35,11 @@ namespace
 	{
 		g_statusHandle = RegisterServiceCtrlHandlerExW(localfido::kServiceName, ControlHandler, nullptr);
 		if (!g_statusHandle) return;
+		SetState(SERVICE_START_PENDING);
 		g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		if (!g_stopEvent) { SetState(SERVICE_STOPPED, GetLastError()); return; }
-		SetState(SERVICE_RUNNING);
 		BrokerService service;
-		const DWORD error = service.Run(g_stopEvent);
+		const DWORD error = service.Run(g_stopEvent, [] { SetState(SERVICE_RUNNING); });
 		CloseHandle(g_stopEvent);
 		g_stopEvent = nullptr;
 		SetState(SERVICE_STOPPED, error);
@@ -53,9 +50,12 @@ int wmain(int argc, wchar_t** argv)
 {
 	if (argc == 2 && _wcsicmp(argv[1], L"--initialize-vault") == 0)
 		return static_cast<int>(localfido::LocalCredentialStore().InitializeForInstall());
+	if (argc == 2 && _wcsicmp(argv[1], L"--validate-maintenance") == 0)
+		return static_cast<int>(localfido::LocalCredentialStore().ValidateMaintenance());
 	if (argc == 2 && _wcsicmp(argv[1], L"--console") == 0)
 	{
 		HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!stop) return static_cast<int>(GetLastError());
 		BrokerService service;
 		const DWORD error = service.Run(stop);
 		CloseHandle(stop);

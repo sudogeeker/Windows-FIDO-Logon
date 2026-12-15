@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <map>
 #include <string>
 #include <utility>
@@ -25,5 +26,6 @@ public:
 	bool residentKey = true;
 	bool userVerification = true;
 
-	int timeout = 120000;
+	int timeout = 0;
+	uint64_t deadlineMs = 0;
 };
