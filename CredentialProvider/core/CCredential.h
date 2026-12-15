@@ -62,9 +62,7 @@ public:
 
 	explicit CCredential(std::shared_ptr<Configuration> configuration);
 	~CCredential();
-	HRESULT Initialize(const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR* descriptors,
-		const FIELD_STATE_PAIR* states, PCWSTR username, PCWSTR domain, PCWSTR password,
-		PCWSTR userSid = nullptr);
+	HRESULT Initialize(PCWSTR username = nullptr, PCWSTR userSid = nullptr);
 	HRESULT FullReset();
 	void Retire();
 
@@ -72,28 +70,27 @@ private:
 	ICredentialProviderCredential* EventCredential() { return static_cast<IConnectableCredentialProviderCredential*>(this); }
 	PCWSTR InitialPrompt() const;
 	HRESULT SetMode(Mode mode);
-	void SetStatus(const std::wstring& text, IQueryContinueWithStatus* query);
+	void SetStatus(PCWSTR text, IQueryContinueWithStatus* query);
+	HRESULT Authenticate(IQueryContinueWithStatus* query);
+	HRESULT VerifyAssertion(const FIDOSignResponse& assertion, IQueryContinueWithStatus* query);
 	void ResetMfa();
 	void ClearPin();
-	HRESULT PackLogon(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* response,
-		CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* serialization);
-	HRESULT PackPasswordChange(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* response,
-		CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* serialization);
-	static HRESULT ReplaceFieldString(PWSTR& destination, PCWSTR source);
+	HRESULT PackLogon(CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION& serialization);
 
 	LONG _references = 1;
 	std::unique_ptr<Configuration> _configuration;
-	CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR _descriptors[FID_NUM_FIELDS]{};
 	FIELD_STATE_PAIR _states[FID_NUM_FIELDS]{};
-	PWSTR _strings[FID_NUM_FIELDS]{};
+	PCWSTR _status = L"";
+	PCWSTR _submitLabel = L"";
 	ICredentialProviderCredentialEvents* _events = nullptr;
 	localfido::BrokerClient _broker;
-	std::optional<localfido::AuthenticationChallenge> _challenge;
-	std::vector<FIDODevice> _devices;
-	std::optional<size_t> _selectedDevice;
+	std::shared_ptr<localfido::AuthenticationChallenge> _challenge;
+	std::optional<FIDODevice> _selectedDevice;
 	std::wstring _userSid;
 	std::wstring _sid;
 	bool _retired = false;
-	bool _mfaComplete = false;
+	ULONGLONG _authorizedUntil = 0;
+	bool _keyVerified = false;
+	bool _submitted = false;
 	bool _passwordChangeAuthorized = false;
 };

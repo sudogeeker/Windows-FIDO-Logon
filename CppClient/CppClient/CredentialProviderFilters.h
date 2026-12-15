@@ -1,6 +1,9 @@
 #pragma once
 
 #include <Windows.h>
+#include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -46,5 +49,35 @@ namespace localfido
 			RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND | RRF_SUBKEY_WOW6464KEY,
 			nullptr, server, &bytes) != ERROR_SUCCESS) return false;
 		return MatchesWindowsGenericFilter(clsid, server, systemDirectory);
+	}
+
+	struct FilterConflict
+	{
+		std::wstring clsid;
+		std::wstring name;
+	};
+
+	inline std::optional<FilterConflict> FindConflictingFilter()
+	{
+		HKEY raw = nullptr;
+		const LONG opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kFilterRegistry, 0,
+			KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY, &raw);
+		if (opened == ERROR_FILE_NOT_FOUND) return std::nullopt;
+		if (opened != ERROR_SUCCESS) throw std::runtime_error("Unable to inspect installed Credential Provider Filters.");
+		std::unique_ptr<std::remove_pointer_t<HKEY>, decltype(&RegCloseKey)> key(raw, RegCloseKey);
+		for (DWORD index = 0;; ++index)
+		{
+			wchar_t name[256]{};
+			DWORD length = ARRAYSIZE(name);
+			const LONG status = RegEnumKeyExW(raw, index, name, &length, nullptr, nullptr, nullptr, nullptr);
+			if (status == ERROR_NO_MORE_ITEMS) return std::nullopt;
+			if (status != ERROR_SUCCESS) throw std::runtime_error("Unable to enumerate Credential Provider Filters.");
+			if (!_wcsicmp(name, kOurFilterClsid) || IsWindowsGenericFilter(name)) continue;
+			wchar_t display[256]{};
+			DWORD bytes = sizeof(display);
+			const LONG read = RegGetValueW(raw, name, nullptr, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+				nullptr, display, &bytes);
+			return FilterConflict{ name, read == ERROR_SUCCESS && *display ? display : L"Unknown provider filter" };
+		}
 	}
 }

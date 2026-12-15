@@ -8,11 +8,21 @@ There is no server, HTTP client, OTP, Push, telemetry, update checker, remote re
 
 - `FidoCore`: USB HID/CTAP2 device access, ES256 registration/assertion validation, local-account resolution, Broker client, and DPAPI vault.
 - `WindowsFidoLogonBroker`: LocalSystem service that owns challenges, SID authorization, signature counters, policy, and atomic vault writes.
-- `WindowsFidoLogonCredentialProvider`: Local Logon/Unlock password flow with fail-closed FIDO MFA for enforced SIDs.
-- `WindowsFidoLogonFilter`: Shows only the Windows FIDO Logon tile for local Logon/Unlock while at least one SID is enforced, and hides the Windows FIDO Logon tile when enforcement is disabled.
+- `WindowsFidoLogonCredentialProvider`: Local and remote interactive Logon/Unlock and applicable Windows credential prompts for local accounts.
+- `WindowsFidoLogonFilter`: Restricts eligible sign-in surfaces to the FIDO provider while at least one SID is enforced. It never restores a provider denied by another filter.
 - `WindowsFidoLogonManager`: Post-login UI for managing the current local user's keys and requesting MFA policy changes.
 
 Read [architecture](doc/architecture.md), [security boundary](doc/security-model.md), and the [test plan](doc/test-plan.md) before deploying it.
+
+## Remote Desktop and CredUI
+
+**Both are on by default when you enable MFA in Manager.** No registry edits are required. With no enforced accounts, the native Windows providers remain available. With any enforced account, provider selection changes machine-wide; the Broker decides which local accounts require a key. Administrators can explicitly disable either scenario with its own machine policy (`REG_DWORD 0`). Missing or invalid settings do not opt out. See [machine policy and deployment checks](RegistryHelpers/README.md).
+
+- **Remote Desktop:** `ProtectRdp` handles interactive logon and unlock **on the host** when Windows invokes LogonUI. Keep NLA on. Incoming Negotiate credentials provide a local account hint only. Re-enter the password and verify a registered key. Windows WebAuthn redirection depends on the exact client, host, session and desktop; alternatively, explicitly select host USB. A missing key or unavailable verification fails the protected attempt.
+- **CredUI:** `ProtectCredUI` applies to supported Windows credential prompts, including UAC when it asks for a local Windows username and password. It does not apply to generic dialogs or yes/no consent. Incoming credentials are never silently submitted.
+- **Not network admission:** Windows may authenticate or reconnect without invoking this provider. Use RD Gateway or an equivalent independently enforced MFA boundary for network admission. Do not rely on a Credential Provider to protect NLA, saved-credential paths, reconnection, Remote Credential Guard or Restricted Admin.
+
+Test in a disposable VM with a working console recovery path **before enabling MFA**. Key redirection inside an existing session does not guarantee availability at sign-in or on a secure desktop. Elevation prompts and cross-account requests depend on the Windows host process and its permissions. Unsupported protected attempts fail rather than falling back to a password.
 
 ## Managing keys
 
@@ -37,15 +47,15 @@ For a verified local package, run:
 
 The script restores the pinned vcpkg graph, builds all projects with the static CRT and Control Flow Guard, runs verifier and source-contract tests, checks PE imports/ASLR/DEP/CFG, builds the MSI, audits its tables, and writes the MSI plus SHA-256 file to `dist`. A source-hash-pinned overlay builds libfido2 1.17.0 with Windows Hello, PC/SC, and NFC disabled; all runtime dependencies use `x64-windows-static`, so the Credential Provider, Broker, and Manager do not ship writable-directory dependency DLLs.
 
-GitHub Actions runs the same path for pushes and pull requests. A tag such as `v1.0.6` must match `versioning/version.h`, `vcpkg.json`, `WiXSetup/Config.wxi`, and the Manager manifest. Tagged releases publish the tested MSI and checksum without requiring a signing certificate; the workflow also creates a GitHub artifact provenance attestation. See [release process](doc/release.md).
+GitHub Actions runs the same path for pushes and pull requests. A tag such as `v1.1.0` must match `versioning/version.h`, `vcpkg.json`, `WiXSetup/Config.wxi`, and the Manager manifest. Tagged releases publish the tested MSI and checksum without requiring a signing certificate; the workflow also creates a GitHub artifact provenance attestation. See [release process](doc/release.md).
 
 Current CI releases are not Authenticode-signed and Windows may show an unknown-publisher warning. Do not install them or enable enforced MFA on a real account until you have verified the checksum/provenance and the binaries pass the hardware and recovery tests in `doc/test-plan.md`. Enabling requires at least one registered USB key; the Manager shows an explicit lockout warning when only one key is present. There is deliberately no password-only fallback, recovery code, or emergency administrator path.
 
 ## Scope
 
-Supported: local console Logon, workstation Unlock, and Safe Mode when the installed Broker SafeBoot entry is honored.
+The default policy covers local console logon, workstation unlock, host-side remote interactive logon/unlock and eligible Windows credential prompts. Validate each on the target Windows build. Safe Mode also depends on the installed Broker SafeBoot entry being honored.
 
-Not supported: RDP, CredUI, domain/Entra/MSA accounts, Windows Hello, synchronized/phone passkeys, NFC, or passkey-only login.
+Not supported: domain/Entra/MSA accounts, Windows Hello, synchronized passkeys, direct NFC integration, or passkey-only login.
 
 Credential Provider filtering controls LogonUI tiles; it is not a custom LSA Authentication Package and is not a complete system authentication boundary.
 

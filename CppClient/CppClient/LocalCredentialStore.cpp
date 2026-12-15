@@ -379,17 +379,7 @@ bool localfido::LocalCredentialStore::Save(Vault& vault, DWORD* error)
 
 DWORD localfido::LocalCredentialStore::ValidateMaintenance()
 {
-	if (RegistryReader::FilterEnabled() != false) return ERROR_INVALID_STATE;
-	HKEY key = nullptr;
-	const auto opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, CONFIG_REGISTRY_PATH, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
-	if (opened != ERROR_SUCCESS) return opened;
-	wchar_t sids[2]{};
-	DWORD type = 0, bytes = sizeof(sids);
-	const auto queried = RegQueryValueExW(key, ENFORCED_SIDS_REGISTRY_VALUE, nullptr, &type,
-		reinterpret_cast<BYTE*>(sids), &bytes);
-	RegCloseKey(key);
-	if (queried != ERROR_SUCCESS || type != REG_MULTI_SZ || bytes != sizeof(sids) || sids[0] || sids[1])
-		return ERROR_INVALID_STATE;
+	if (!RegistryReader::EnforcementDisabled()) return ERROR_INVALID_STATE;
 	Vault vault;
 	DWORD error = ERROR_SUCCESS;
 	if (!Load(vault, &error)) return error ? error : ERROR_INVALID_DATA;
@@ -495,18 +485,6 @@ bool localfido::LocalCredentialStore::RefreshLocalAccounts(DWORD* error, Vault* 
 	if (!synchronized) return false;
 	if (snapshot) *snapshot = std::move(vault);
 	return true;
-}
-
-std::vector<std::wstring> localfido::LocalCredentialStore::ReadEnforcedSids()
-{
-	RegistryReader reader(CONFIG_REGISTRY_PATH);
-	return reader.GetMultiSZ(ENFORCED_SIDS_REGISTRY_VALUE);
-}
-
-bool localfido::LocalCredentialStore::IsSidEnforced(const std::wstring& sid)
-{
-	const auto sids = ReadEnforcedSids();
-	return std::any_of(sids.begin(), sids.end(), [&](const std::wstring& value) { return _wcsicmp(value.c_str(), sid.c_str()) == 0; });
 }
 
 bool localfido::LocalCredentialStore::SynchronizeEnforcedRegistry(const Vault& vault, DWORD* error)

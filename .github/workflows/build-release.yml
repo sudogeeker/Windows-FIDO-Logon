@@ -86,6 +86,15 @@ jobs:
           }
           .\build.ps1 @arguments
 
+      - name: Upload compiler diagnostics and test results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: WindowsFidoLogon-test-results
+          path: obj/TestResults/Release/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Upload tested MSI
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

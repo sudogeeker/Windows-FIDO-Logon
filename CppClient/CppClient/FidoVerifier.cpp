@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <vector>
 
 #pragma comment(lib, "Bcrypt.lib")
@@ -23,10 +24,11 @@ namespace
 	constexpr BYTE kUserVerified = 0x04;
 	constexpr BYTE kAttestedCredentialData = 0x40;
 
-	std::vector<unsigned char> Decode(const std::string& value)
+	struct CborDeleter
 	{
-		return Convert::Base64URLDecode(value);
-	}
+		void operator()(cbor_item_t* item) const { cbor_decref(&item); }
+	};
+	using CborPtr = std::unique_ptr<cbor_item_t, CborDeleter>;
 
 	bool Sha256(const BYTE* data, size_t size, BYTE output[32])
 	{
@@ -57,11 +59,18 @@ namespace
 	{
 		try
 		{
-			const json value = json::parse(clientData.begin(), clientData.end());
+			if (clientData.size() > 4096) { error = "client data is too large"; return false; }
+			std::set<std::string> fields;
+			const json value = json::parse(clientData.begin(), clientData.end(),
+				[&](int depth, json::parse_event_t event, json& field) {
+					if (depth > 4 || (depth == 1 && event == json::parse_event_t::key &&
+						!fields.insert(field.get<std::string>()).second)) throw std::invalid_argument("invalid client data");
+					return true;
+				});
 			if (value.value("type", "") != expectedType) { error = "client data type mismatch"; return false; }
 			if (value.value("challenge", "") != expectedChallenge) { error = "challenge mismatch"; return false; }
 			if (value.value("origin", "") != expectedOrigin) { error = "origin mismatch"; return false; }
-			if (value.value("crossOrigin", false)) { error = "cross-origin ceremony rejected"; return false; }
+			if (value.value("crossOrigin", false) || value.contains("topOrigin")) { error = "cross-origin ceremony rejected"; return false; }
 			return true;
 		}
 		catch (...)
@@ -84,6 +93,7 @@ namespace
 		const BYTE flags = authData[32];
 		if ((flags & kUserPresent) == 0) { error = "user presence flag missing"; return false; }
 		if ((flags & kUserVerified) == 0) { error = "user verification flag missing"; return false; }
+		if (flags & 0x18) { error = "backup-eligible or synchronized credential rejected"; return false; }
 		signCount = (static_cast<uint32_t>(authData[33]) << 24) |
 			(static_cast<uint32_t>(authData[34]) << 16) |
 			(static_cast<uint32_t>(authData[35]) << 8) |
@@ -95,63 +105,34 @@ namespace
 	{
 		coordinates.clear();
 		cbor_load_result load{};
-		cbor_item_t* map = cbor_load(cose.data(), cose.size(), &load);
-		if (!map || !cbor_isa_map(map) || load.read != cose.size() || cbor_map_size(map) > 32)
-		{
-			if (map) cbor_decref(&map);
-			return false;
-		}
-		int algorithm = 0;
-		int keyType = 0;
-		int curve = 0;
-		bool hasAlgorithm = false;
-		bool hasKeyType = false;
-		bool hasCurve = false;
-		bool hasX = false;
-		bool hasY = false;
-		std::vector<unsigned char> x, y;
-		const auto pairs = cbor_map_handle(map);
-		const auto count = cbor_map_size(map);
+		CborPtr map(cbor_load(cose.data(), cose.size(), &load));
+		if (!map || !cbor_isa_map(map.get()) || load.read != cose.size() || cbor_map_size(map.get()) > 32) return false;
+		std::set<int> seen;
+		const BYTE* horizontal = nullptr;
+		const BYTE* vertical = nullptr;
+		const auto pairs = cbor_map_handle(map.get());
+		const auto count = cbor_map_size(map.get());
 		for (size_t index = 0; index < count; ++index)
 		{
-			int key = 0;
-			if (cbor_isa_uint(pairs[index].key)) key = static_cast<int>(cbor_get_int(pairs[index].key));
-			else if (cbor_isa_negint(pairs[index].key)) key = -1 - static_cast<int>(cbor_get_int(pairs[index].key));
-			else continue;
-			if (key == 1 && cbor_isa_uint(pairs[index].value))
+			const auto& pair = pairs[index];
+			if ((!cbor_isa_uint(pair.key) && !cbor_isa_negint(pair.key)) || cbor_get_int(pair.key) > INT_MAX) return false;
+			const int number = static_cast<int>(cbor_get_int(pair.key));
+			const int key = cbor_isa_uint(pair.key) ? number : -1 - number;
+			if (!seen.insert(key).second) return false;
+			if (key == 1 && (!cbor_isa_uint(pair.value) || cbor_get_int(pair.value) != 2)) return false;
+			if (key == 3 && (!cbor_isa_negint(pair.value) || cbor_get_int(pair.value) != -1 - COSE_ES256)) return false;
+			if (key == -1 && (!cbor_isa_uint(pair.value) || cbor_get_int(pair.value) != 1)) return false;
+			if (key == -2 || key == -3)
 			{
-				if (hasKeyType) { cbor_decref(&map); return false; }
-				hasKeyType = true;
-				keyType = static_cast<int>(cbor_get_int(pairs[index].value));
-			}
-			else if (key == 3 && cbor_isa_negint(pairs[index].value))
-			{
-				if (hasAlgorithm) { cbor_decref(&map); return false; }
-				hasAlgorithm = true;
-				algorithm = -1 - static_cast<int>(cbor_get_int(pairs[index].value));
-			}
-			else if (key == -1 && cbor_isa_uint(pairs[index].value))
-			{
-				if (hasCurve) { cbor_decref(&map); return false; }
-				hasCurve = true;
-				curve = static_cast<int>(cbor_get_int(pairs[index].value));
-			}
-			else if ((key == -2 || key == -3) && cbor_isa_bytestring(pairs[index].value))
-			{
-				const auto begin = cbor_bytestring_handle(pairs[index].value);
-				const auto length = cbor_bytestring_length(pairs[index].value);
-				bool& seen = key == -2 ? hasX : hasY;
-				if (seen || !begin || length != 32) { cbor_decref(&map); return false; }
-				seen = true;
-				(key == -2 ? x : y).assign(begin, begin + length);
+				if (!cbor_isa_bytestring(pair.value) || !cbor_bytestring_is_definite(pair.value) ||
+					cbor_bytestring_length(pair.value) != 32) return false;
+				(key == -2 ? horizontal : vertical) = cbor_bytestring_handle(pair.value);
 			}
 		}
-		cbor_decref(&map);
-		if (!hasKeyType || !hasAlgorithm || !hasCurve || !hasX || !hasY ||
-			keyType != 2 || algorithm != COSE_ES256 || curve != 1 || x.size() != 32 || y.size() != 32) return false;
+		if (!seen.count(1) || !seen.count(3) || !seen.count(-1) || !horizontal || !vertical) return false;
 		coordinates.reserve(64);
-		coordinates.insert(coordinates.end(), x.begin(), x.end());
-		coordinates.insert(coordinates.end(), y.begin(), y.end());
+		coordinates.insert(coordinates.end(), horizontal, horizontal + 32);
+		coordinates.insert(coordinates.end(), vertical, vertical + 32);
 		return true;
 	}
 
@@ -175,14 +156,13 @@ namespace
 		}
 		credentialId.assign(authData.begin() + 55, authData.begin() + coseOffset);
 		cbor_load_result load{};
-		cbor_item_t* item = cbor_load(authData.data() + coseOffset, authData.size() - coseOffset, &load);
-		if (!item || !cbor_isa_map(item) || load.read == 0)
+		CborPtr item(cbor_load(authData.data() + coseOffset, authData.size() - coseOffset, &load));
+		if (!item || !cbor_isa_map(item.get()) || !load.read || load.read > 1024 ||
+			(!(authData[32] & 0x80) && load.read != authData.size() - coseOffset))
 		{
-			if (item) cbor_decref(&item);
 			error = "invalid COSE public key";
 			return false;
 		}
-		cbor_decref(&item);
 		cose.assign(authData.begin() + coseOffset, authData.begin() + coseOffset + load.read);
 		std::vector<unsigned char> coordinates;
 		if (!CoseEs256Coordinates(cose, coordinates))
@@ -212,21 +192,28 @@ bool localfido::FidoVerifier::VerifyAssertion(
 	const auto& assertion = response.assertions.front();
 	if (assertion.credentialid != credential.credentialId) { error = "credential does not belong to account"; return false; }
 
-	const auto clientData = Decode(response.clientdata);
-	const auto authData = Decode(assertion.authenticatordata);
-	const auto signature = Decode(assertion.signaturedata);
-	const auto credentialId = Decode(assertion.credentialid);
-	const auto cosePublicKey = Decode(credential.cosePublicKey);
+	const auto clientData = Convert::Base64URLDecode(response.clientdata);
+	const auto authData = Convert::Base64URLDecode(assertion.authenticatordata);
+	const auto signature = Convert::Base64URLDecode(assertion.signaturedata);
+	const auto credentialId = Convert::Base64URLDecode(assertion.credentialid);
+	const auto cosePublicKey = Convert::Base64URLDecode(credential.cosePublicKey);
 	std::vector<unsigned char> publicKey;
 	if (clientData.empty() || authData.empty() || signature.empty() || credentialId.empty() ||
-		cosePublicKey.empty() || !CoseEs256Coordinates(cosePublicKey, publicKey))
+		credentialId.size() > kMaximumCredentialIdBytes || cosePublicKey.empty() || cosePublicKey.size() > 1024 ||
+		!CoseEs256Coordinates(cosePublicKey, publicKey))
 	{
 		error = "invalid base64url assertion field";
 		return false;
 	}
 	if (!VerifyClientData(clientData, "webauthn.get", expectedChallenge, expectedOrigin, error)) return false;
-	if (!VerifyAuthenticatorData(authData, expectedRpId, newSignCount, error)) return false;
-	if (credential.signCount != 0 && (newSignCount == 0 || newSignCount <= credential.signCount))
+	uint32_t counter = 0;
+	if (!VerifyAuthenticatorData(authData, expectedRpId, counter, error)) return false;
+	if ((authData[32] & kAttestedCredentialData) || ((authData[32] & 0x80) != 0) != (authData.size() > 37))
+	{
+		error = "invalid assertion data flags";
+		return false;
+	}
+	if (credential.signCount && counter <= credential.signCount)
 	{
 		error = "signature counter did not increase";
 		return false;
@@ -257,6 +244,7 @@ bool localfido::FidoVerifier::VerifyAssertion(
 		error = std::string("assertion signature verification failed: ") + fido_strerr(result);
 		return false;
 	}
+	newSignCount = counter;
 	return true;
 }
 
@@ -270,8 +258,8 @@ bool localfido::FidoVerifier::VerifyRegistration(
 	std::string& error)
 {
 	error.clear();
-	const auto attestation = Decode(attestationObject);
-	const auto clientData = Decode(clientDataJson);
+	const auto attestation = Convert::Base64URLDecode(attestationObject);
+	const auto clientData = Convert::Base64URLDecode(clientDataJson);
 	if (attestation.empty() || clientData.empty()) { error = "invalid registration encoding"; return false; }
 	if (!VerifyClientData(clientData, "webauthn.create", expectedChallenge, expectedOrigin, error)) return false;
 
@@ -322,10 +310,6 @@ bool localfido::FidoVerifier::VerifyRegistration(
 	result.credentialId = Convert::Base64URLEncode(extractedId);
 	result.cosePublicKey = Convert::Base64URLEncode(cose);
 	result.aaguid = Convert::Base64URLEncode(authData.data() + 37, 16);
-	result.clientDataJson = clientDataJson;
-	result.authenticatorData = Convert::Base64URLEncode(authData);
-	result.attestationStatement = attestationObject;
-	result.attestationFormat = format;
 	result.algorithm = kEs256Algorithm;
 	result.signCount = signCount;
 	if (result.credentialId.empty() || result.cosePublicKey.empty()) { error = "registration omitted credential material"; return false; }

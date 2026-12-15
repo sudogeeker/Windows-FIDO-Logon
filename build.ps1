@@ -21,15 +21,14 @@ if (-not $vsInstall) { throw 'Visual C++ x64 build tools were not found.' }
 
 $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } elseif ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
 $vcpkg = Join-Path $vcpkgRoot 'vcpkg.exe'
+$installedRoot = Join-Path $root 'vcpkg_installed'
 if (-not $SkipDependencies) {
     if (-not (Test-Path -LiteralPath $vcpkg)) { throw "vcpkg.exe was not found at $vcpkg" }
-    $installedRoot = Join-Path $root 'vcpkg_installed'
     $overlayPorts = Join-Path $root 'vcpkg-overlays'
     & $vcpkg install --triplet x64-windows-static "--x-manifest-root=$root" "--x-install-root=$installedRoot" "--overlay-ports=$overlayPorts"
     if ($LASTEXITCODE -ne 0) { throw 'vcpkg dependency restore failed.' }
 }
 
-$installedRoot = Join-Path $root 'vcpkg_installed'
 $dependencyLibraryDirectory = if ($Configuration -eq 'Debug') {
     Join-Path $installedRoot 'x64-windows-static\debug\lib'
 } else {
@@ -69,31 +68,24 @@ $projects = @(
     'BrokerService\BrokerService.vcxproj',
     'Manager\Manager.vcxproj'
 )
+$results = Join-Path $root "obj\TestResults\$Configuration"
+New-Item -ItemType Directory -Force -Path $results | Out-Null
 foreach ($project in $projects) {
-    & $msbuild (Join-Path $root $project) @common
-    if ($LASTEXITCODE -ne 0) { throw "Build failed: $project" }
+    $name = [IO.Path]::GetFileNameWithoutExtension($project)
+    $log = Join-Path $results "$name.build.log"
+    & $msbuild (Join-Path $root $project) @common "/flp:logfile=$log;errorsonly;encoding=UTF-8"
+    if ($LASTEXITCODE -ne 0) {
+        $reason = if (Test-Path -LiteralPath $log) { (Get-Content -LiteralPath $log -First 5) -join "`n" }
+        throw "Build failed: $project`n$reason`nCompiler log: $log"
+    }
 }
 
 $buildDirectory = Join-Path $root "bin\x64\$Configuration"
-& (Join-Path $buildDirectory 'FidoVerifierTests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'FidoVerifierTests failed.' }
-& (Join-Path $buildDirectory 'BrokerProtocolTests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'BrokerProtocolTests failed.' }
-& (Join-Path $buildDirectory 'ManagerUiTests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'ManagerUiTests failed.' }
-& (Join-Path $buildDirectory 'CredentialUiTests.exe')
-if ($LASTEXITCODE -ne 0) { throw 'CredentialUiTests failed.' }
+& (Join-Path $root 'Tests\run-native.ps1') -BuildDirectory $buildDirectory -ResultsDirectory $results
 
 $toolset = Get-ChildItem -LiteralPath (Join-Path $vsInstall 'VC\Tools\MSVC') -Directory | Sort-Object Name -Descending | Select-Object -First 1
 if (-not $toolset) { throw 'MSVC toolset directory was not found.' }
 $dumpbin = Join-Path $toolset.FullName 'bin\Hostx64\x64\dumpbin.exe'
-
-$runtimeBinaries = @(
-    'WindowsFidoLogonCredentialProvider.dll',
-    'WindowsFidoLogonFilter.dll',
-    'WindowsFidoLogonBroker.exe',
-    'WindowsFidoLogonManager.exe'
-) | ForEach-Object { Join-Path $buildDirectory $_ }
 
 & (Join-Path $root 'Tests\verify-binaries.ps1') -BuildDirectory $buildDirectory -DumpbinPath $dumpbin
 

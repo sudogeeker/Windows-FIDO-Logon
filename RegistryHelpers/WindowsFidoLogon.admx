@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="wfl" namespace="WindowsFidoLogon.Policies" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <supportedOn>
+    <definitions>
+      <definition name="Wfl110" displayName="$(string.Wfl110)" />
+    </definitions>
+  </supportedOn>
+  <categories>
+    <category name="WindowsFidoLogon" displayName="$(string.Product)" />
+  </categories>
+  <policies>
+    <policy name="ProtectRdp" class="Machine" displayName="$(string.ProtectRdp)" explainText="$(string.ProtectRdpHelp)" key="SOFTWARE\Policies\WindowsFidoLogon" valueName="ProtectRdp">
+      <parentCategory ref="WindowsFidoLogon" />
+      <supportedOn ref="Wfl110" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="UseHostUsbForRdp" class="Machine" displayName="$(string.UseHostUsbForRdp)" explainText="$(string.UseHostUsbForRdpHelp)" key="SOFTWARE\Policies\WindowsFidoLogon" valueName="UseHostUsbForRdp">
+      <parentCategory ref="WindowsFidoLogon" />
+      <supportedOn ref="Wfl110" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="ProtectCredUI" class="Machine" displayName="$(string.ProtectCredUI)" explainText="$(string.ProtectCredUIHelp)" key="SOFTWARE\Policies\WindowsFidoLogon" valueName="ProtectCredUI">
+      <parentCategory ref="WindowsFidoLogon" />
+      <supportedOn ref="Wfl110" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="RequireKeyForManagement" class="Machine" displayName="$(string.RequireKeyForManagement)" explainText="$(string.RequireKeyForManagementHelp)" key="SOFTWARE\Policies\WindowsFidoLogon" valueName="RequireKeyForManagement">
+      <parentCategory ref="WindowsFidoLogon" />
+      <supportedOn ref="Wfl110" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="RequireBackupKey" class="Machine" displayName="$(string.RequireBackupKey)" explainText="$(string.RequireBackupKeyHelp)" key="SOFTWARE\Policies\WindowsFidoLogon" valueName="RequireBackupKey">
+      <parentCategory ref="WindowsFidoLogon" />
+      <supportedOn ref="Wfl110" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+  </policies>
+</policyDefinitions>

@@ -3,8 +3,10 @@
 
 namespace localfido
 {
+	inline constexpr DWORD kPipeClientAccess = GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
+
 	inline bool TransferBrokerMessage(HANDLE pipe, void* buffer, DWORD bytes, DWORD& transferred,
-		bool write, DWORD timeoutMs = 15000)
+		bool write, DWORD timeoutMs = 15000, HANDLE stop = nullptr)
 	{
 		OVERLAPPED operation{};
 		operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -14,15 +16,17 @@ namespace localfido
 		DWORD error = ok ? ERROR_SUCCESS : GetLastError();
 		if (!ok && error == ERROR_IO_PENDING)
 		{
-			const DWORD wait = WaitForSingleObject(operation.hEvent, timeoutMs);
-			if (wait == WAIT_OBJECT_0)
+			const HANDLE waits[] = { stop, operation.hEvent };
+			const DWORD wait = stop ? WaitForMultipleObjects(2, waits, FALSE, timeoutMs) :
+				WaitForSingleObject(operation.hEvent, timeoutMs);
+			if (wait == WAIT_OBJECT_0 + (stop ? 1u : 0u))
 			{
 				ok = GetOverlappedResult(pipe, &operation, &transferred, FALSE);
 				error = ok ? ERROR_SUCCESS : GetLastError();
 			}
 			else
 			{
-				error = wait == WAIT_TIMEOUT ? ERROR_SEM_TIMEOUT : GetLastError();
+				error = wait == WAIT_TIMEOUT ? ERROR_SEM_TIMEOUT : wait == WAIT_FAILED ? GetLastError() : ERROR_OPERATION_ABORTED;
 				CancelIoEx(pipe, &operation);
 				// Drain cancellation before the stack OVERLAPPED and buffer are released.
 				DWORD ignored = 0;

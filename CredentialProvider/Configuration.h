@@ -8,13 +8,11 @@
 class Configuration
 {
 public:
-	void Load();
 	void ClearSecrets();
 	~Configuration() { ClearSecrets(); }
 
-	bool debugLog = false;
-	bool noDefault = false;
 	bool isRemoteSession = false;
+	bool useHostUsb = false;
 	Mode mode = Mode::USERNAME_PASSWORD;
 
 	struct ProviderState
@@ -28,11 +26,9 @@ public:
 	struct CredentialState
 	{
 		std::wstring username;
-		std::wstring domain;
 		std::wstring password;
 		std::wstring fidoPin;
 		std::wstring newPassword1;
 		std::wstring newPassword2;
-		bool passwordMustChange = false;
 	} credential;
 };

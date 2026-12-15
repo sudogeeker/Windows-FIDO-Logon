@@ -1,6 +1,7 @@
 #include "CProvider.h"
 
-#include "Logger.h"
+#include "SignIn.h"
+#include "RegistryReader.h"
 #include "scenario.h"
 #include "Localization.h"
 
@@ -11,7 +12,6 @@
 
 CProvider::CProvider() : _configuration(std::make_shared<Configuration>())
 {
-	_configuration->Load();
 	DllAddRef();
 }
 
@@ -25,10 +25,55 @@ CProvider::~CProvider()
 HRESULT CProvider::SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD flags)
 {
 	ClearCredentials();
+	_hintSid.clear();
+	_inputReady = false;
+	if ((_configuration->provider.scenario == CPUS_CREDUI) != (scenario == CPUS_CREDUI)) _users.Reset();
+	_configuration->provider.scenario = CPUS_INVALID;
+	_configuration->isRemoteSession = localfido::RemoteSession();
+	const auto mode = localfido::SignInPolicy::Read().Mode(scenario, flags, _configuration->isRemoteSession);
+	if (mode != localfido::SignInMode::Fido)
+		return E_NOTIMPL;
+	_configuration->useHostUsb = scenario != CPUS_CREDUI && _configuration->isRemoteSession && RegistryReader::UseHostUsbForRdp();
 	_configuration->provider.scenario = scenario;
-	_configuration->provider.flags = flags;
-	if (_configuration->isRemoteSession) return E_NOTIMPL;
-	return (scenario == CPUS_LOGON || scenario == CPUS_UNLOCK_WORKSTATION) ? S_OK : E_NOTIMPL;
+	_configuration->provider.flags = scenario == CPUS_CREDUI ? flags : 0;
+	_inputReady = !(_configuration->provider.flags & (CREDUIWIN_IN_CRED_ONLY | CREDUIWIN_AUTHPACKAGE_ONLY));
+	return S_OK;
+}
+
+HRESULT CProvider::SetSerialization(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* input)
+{
+	ClearCredentials();
+	_hintSid.clear();
+	_inputReady = false;
+	if (!input) return E_INVALIDARG;
+	const auto& provider = _configuration->provider;
+	if (provider.scenario == CPUS_INVALID) return E_UNEXPECTED;
+	if (provider.scenario != CPUS_CREDUI && !_configuration->isRemoteSession)
+	{
+		_inputReady = true;
+		return E_NOTIMPL;
+	}
+	ULONG negotiate = 0;
+	const HRESULT status = localfido::NegotiatePackage(negotiate);
+	if (FAILED(status)) return status;
+	if (input->ulAuthenticationPackage != negotiate) return E_NOTIMPL;
+	if (input->cbSerialization == 0 && !(provider.flags & CREDUIWIN_IN_CRED_ONLY))
+	{
+		_inputReady = true;
+		return S_OK;
+	}
+	try
+	{
+		std::wstring identity, username, computer, sid;
+		const bool wow = (provider.flags & CREDUIWIN_PACK_32_WOW) != 0;
+		if (FAILED(localfido::ReadIdentity(*input, wow, identity))) return E_INVALIDARG;
+		if (!localfido::ResolveLocalAccount(identity, username, computer, sid) ||
+			!localfido::PermittedCredUiUser(provider.flags, username, sid)) return E_ACCESSDENIED;
+		_hintSid = std::move(sid);
+		_inputReady = true;
+		return S_OK;
+	}
+	catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 }
 
 HRESULT CProvider::Advise(ICredentialProviderEvents* events, UINT_PTR context)
@@ -99,26 +144,32 @@ HRESULT CProvider::SetUserArray(ICredentialProviderUserArray* users)
 HRESULT CProvider::CreateCredentials()
 {
 	if (_credentialsReady) return S_OK;
-	if (_configuration->isRemoteSession ||
-		(_configuration->provider.scenario != CPUS_LOGON &&
-		 _configuration->provider.scenario != CPUS_UNLOCK_WORKSTATION)) return E_NOTIMPL;
-	if (!_users) return S_OK;
+	const auto& provider = _configuration->provider;
+	if (provider.scenario == CPUS_INVALID) return E_NOTIMPL;
+	if (!_inputReady) return S_OK;
+	const bool standalone = provider.scenario == CPUS_CREDUI || _configuration->isRemoteSession;
+	if (!_users && !standalone) return S_OK;
 	try
 	{
+		if ((provider.flags & CREDUIWIN_ENUMERATE_CURRENT_USER) && _hintSid.empty())
+		{
+			std::wstring current;
+			if (!localfido::CurrentLocalSid(current)) return E_ACCESSDENIED;
+			_hintSid = std::move(current);
+		}
 		// Commit only a complete enumeration. Never publish a partial user list.
 		std::vector<Microsoft::WRL::ComPtr<CCredential>> credentials;
-		auto append = [&](PCWSTR username, PCWSTR computer, PCWSTR sid) -> HRESULT
+		auto append = [&](PCWSTR username, PCWSTR sid) -> HRESULT
 		{
 			Microsoft::WRL::ComPtr<CCredential> credential;
 			credential.Attach(new CCredential(_configuration));
-			const HRESULT status = credential->Initialize(s_rgScenarioCredProvFieldDescriptors,
-				s_rgScenarioUsernamePassword, username, computer, nullptr, sid);
+			const HRESULT status = credential->Initialize(username, sid);
 			if (FAILED(status)) return status;
 			credentials.push_back(std::move(credential));
 			return S_OK;
 		};
 		DWORD count = 0;
-		HRESULT status = _users->GetCount(&count);
+		HRESULT status = _users ? _users->GetCount(&count) : S_OK;
 		if (FAILED(status)) return status;
 		std::set<std::wstring> seen;
 		for (DWORD index = 0; index < count; ++index)
@@ -135,19 +186,27 @@ HRESULT CProvider::CreateCredentials()
 			status = user->GetSid(&rawSid);
 			std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> sid(rawSid, CoTaskMemFree);
 			if (FAILED(status)) return status;
-			if (!sid || !*sid) continue;
+			if (!sid || !*sid || (!_hintSid.empty() && _hintSid != sid.get())) continue;
 			std::wstring username, computer;
 			if (!localfido::ResolveLocalSid(sid.get(), username, computer)) continue;
+			if (!localfido::PermittedCredUiUser(provider.flags, username, sid.get())) continue;
 			if (!seen.insert(sid.get()).second) continue;
-			status = append(username.c_str(), computer.c_str(), sid.get());
+			status = append(username.c_str(), sid.get());
 			if (FAILED(status)) return status;
 		}
-		CREDENTIAL_PROVIDER_ACCOUNT_OPTIONS options = CPAO_NONE;
-		status = _users->GetAccountOptions(&options);
+		CREDENTIAL_PROVIDER_ACCOUNT_OPTIONS options = CPAO_EMPTY_LOCAL;
+		if (_users) status = _users->GetAccountOptions(&options);
 		if (FAILED(status)) return status;
 		if (options & CPAO_EMPTY_LOCAL)
 		{
-			status = append(nullptr, nullptr, nullptr);
+			if (!_hintSid.empty() && credentials.empty())
+			{
+				std::wstring username, computer;
+				if (!localfido::ResolveLocalSid(_hintSid, username, computer) ||
+					!localfido::PermittedCredUiUser(provider.flags, username, _hintSid)) return E_ACCESSDENIED;
+				status = append(username.c_str(), _hintSid.c_str());
+			}
+			else if (_hintSid.empty()) status = append(nullptr, nullptr);
 			if (FAILED(status)) return status;
 		}
 		_credentials = std::move(credentials);

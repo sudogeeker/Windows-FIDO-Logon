@@ -2,31 +2,60 @@
 #include "LocalFidoTypes.h"
 
 #include <Windows.h>
+#include <atomic>
+#include <cwchar>
 #include <string>
 
 namespace
 {
 	SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
-	SERVICE_STATUS g_status{};
 	HANDLE g_stopEvent = nullptr;
+	SRWLOCK g_serviceLock = SRWLOCK_INIT;
+
+	void WriteAudit(DWORD eventId, PCWSTR action, bool success, PCWSTR callerSid, DWORD desktopSession) noexcept
+	{
+		static std::atomic<ULONGLONG> nextFailure{};
+		if (!success && eventId != 100)
+		{
+			const auto now = GetTickCount64();
+			auto next = nextFailure.load();
+			if (now < next || !nextFailure.compare_exchange_strong(next, now + 1000)) return;
+		}
+		const HANDLE source = RegisterEventSourceW(nullptr, localfido::kServiceName);
+		if (!source) return;
+		wchar_t text[512]{};
+		swprintf_s(text, L"%ls: %ls. Caller SID: %ls. Windows session: %lu.",
+			action, success ? L"accepted" : L"rejected", callerSid, desktopSession);
+		PCWSTR strings[] = { text };
+		ReportEventW(source, success ? EVENTLOG_INFORMATION_TYPE : EVENTLOG_WARNING_TYPE,
+			0, eventId, nullptr, 1, 0, strings, nullptr);
+		DeregisterEventSource(source);
+	}
 
 	void SetState(DWORD state, DWORD error = NO_ERROR)
 	{
-		g_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-		g_status.dwCurrentState = state;
-		g_status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
-		g_status.dwWin32ExitCode = error;
-		g_status.dwCheckPoint = state == SERVICE_START_PENDING ? 1 : 0;
-		g_status.dwWaitHint = state == SERVICE_START_PENDING ? 30000 : 0;
-		if (g_statusHandle) SetServiceStatus(g_statusHandle, &g_status);
+		SERVICE_STATUS status{};
+		status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+		status.dwCurrentState = state;
+		status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
+		status.dwWin32ExitCode = error;
+		const bool pending = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING;
+		status.dwCheckPoint = pending ? 1 : 0;
+		status.dwWaitHint = pending ? 30000 : 0;
+		SetServiceStatus(g_statusHandle, &status);
 	}
 
 	DWORD WINAPI ControlHandler(DWORD control, DWORD, void*, void*)
 	{
 		if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN)
 		{
-			SetState(SERVICE_STOP_PENDING);
-			SetEvent(g_stopEvent);
+			AcquireSRWLockExclusive(&g_serviceLock);
+			if (g_stopEvent)
+			{
+				SetState(SERVICE_STOP_PENDING);
+				SetEvent(g_stopEvent);
+			}
+			ReleaseSRWLockExclusive(&g_serviceLock);
 		}
 		return NO_ERROR;
 	}
@@ -38,11 +67,17 @@ namespace
 		SetState(SERVICE_START_PENDING);
 		g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		if (!g_stopEvent) { SetState(SERVICE_STOPPED, GetLastError()); return; }
-		BrokerService service;
-		const DWORD error = service.Run(g_stopEvent, [] { SetState(SERVICE_RUNNING); });
+		BrokerService service(WriteAudit);
+		const DWORD error = service.Run(g_stopEvent, [] {
+			SetState(SERVICE_RUNNING);
+			WriteAudit(100, L"Broker startup", true, L"S-1-5-18", 0);
+		});
+		if (error) WriteAudit(100, L"Broker startup or processing", false, L"S-1-5-18", 0);
+		AcquireSRWLockExclusive(&g_serviceLock);
 		CloseHandle(g_stopEvent);
 		g_stopEvent = nullptr;
 		SetState(SERVICE_STOPPED, error);
+		ReleaseSRWLockExclusive(&g_serviceLock);
 	}
 }
 

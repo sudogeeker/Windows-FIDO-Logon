@@ -1,6 +1,12 @@
 # Changelog
 
-## 1.0.6 (unreleased)
+## 1.1.0 (unreleased)
+
+- Protect remote interactive LogonUI and applicable Windows credential prompts by default when MFA is active. Allow separate machine-policy exclusions. Route identity-only remote hints, require fresh input and support native/WOW CredUI output. This does not change NLA or protect consent-only UAC.
+- Clarify English and Simplified Chinese Windows key prompts and distinguish cancellation, timeout and remote key failures.
+- Add administrative templates, a read-only deployment check, an optional existing-key management proof, a two-credential policy and local Broker audit events.
+- Isolate stalled pipe clients, restrict pipe rights, bind challenges to Windows sessions and retire abandoned challenges. Reject ambiguous signed data and backup-eligible credentials.
+- Fix the Manager icon build error caused by the Windows SDK `small` macro. Exercise the actual COM DLLs, malformed input, concurrency, management authorization, and CI timeouts and diagnostics.
 
 - Block maintenance unless the registry and primary vault agree that MFA is off. Report Broker readiness only after account reconciliation and pipe creation.
 - Share one deadline across USB operations and reserve time for the Broker. Allow cancellation in Manager and reconcile uncertain enrollment results.

@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -25,25 +26,37 @@ namespace
 	void CheckFilterPolicy()
 	{
 		const GUID ours{ 1 }, other{ 2 };
+		const localfido::SignInPolicy defaults;
+		Require(defaults.Mode(CPUS_LOGON, 0, true) == localfido::SignInMode::Fido &&
+			defaults.Mode(CPUS_UNLOCK_WORKSTATION, 0, true) == localfido::SignInMode::Fido &&
+			defaults.Mode(CPUS_CREDUI, CREDUIWIN_SECURE_PROMPT, false) == localfido::SignInMode::Fido,
+			"default policy did not cover interactive remote sessions and Windows credential prompts");
 		for (const auto scenario : { CPUS_LOGON, CPUS_UNLOCK_WORKSTATION, CPUS_CREDUI, CPUS_CHANGE_PASSWORD, CPUS_PLAP })
 		for (const bool remote : { false, true })
-		for (const auto policy : { std::optional<bool>{}, std::optional<bool>{ false }, std::optional<bool>{ true } })
+		for (const bool rdp : { false, true })
+		for (const bool credUi : { false, true })
+		for (const DWORD flags : { 0ul, static_cast<DWORD>(CREDUIWIN_GENERIC),
+			static_cast<DWORD>(CREDUIWIN_GENERIC | CREDUIWIN_CHECKBOX | CREDUIWIN_PACK_32_WOW),
+			static_cast<DWORD>(CREDUIWIN_IN_CRED_ONLY | CREDUIWIN_PACK_32_WOW),
+			static_cast<DWORD>(CREDUIWIN_AUTHPACKAGE_ONLY | CREDUIWIN_ENUMERATE_CURRENT_USER),
+			static_cast<DWORD>(CREDUIWIN_SECURE_PROMPT | CREDUIWIN_ENUMERATE_ADMINS) })
+		for (const bool active : { false, true })
 		for (int mask = 0; mask < 4; ++mask)
 		for (int position = 0; position < 2; ++position)
 		{
 			const GUID providers[] = { position == 0 ? ours : other, position == 1 ? ours : other };
 			BOOL allowed[] = { (mask & 1) != 0, (mask & 2) != 0 };
-			const bool local = !remote && (scenario == CPUS_LOGON || scenario == CPUS_UNLOCK_WORKSTATION);
-			bool read = false;
-			Require(localfido::FilterProviders(scenario, remote, ours, providers, allowed, 2, [&] {
-				read = true;
-				return policy;
-			}) == S_OK && read == local, "unexpected filtering scope");
+			const bool handled = ((!remote || rdp) && (scenario == CPUS_LOGON || scenario == CPUS_UNLOCK_WORKSTATION)) ||
+				(credUi && scenario == CPUS_CREDUI && !(flags & CREDUIWIN_GENERIC));
+			const localfido::SignInPolicy policy{ rdp, credUi, active };
+			const auto mode = policy.Mode(scenario, flags, remote);
+			Require((mode != localfido::SignInMode::Unhandled) == handled &&
+				localfido::FilterProviders(mode, ours, providers, allowed, 2) == S_OK, "unexpected filtering scope");
 			for (int index = 0; index < 2; ++index)
 			{
 				const bool originallyAllowed = (mask & (1 << index)) != 0;
-				const bool expected = originallyAllowed && (!local || ((index == position) == (policy != false)));
-				Require(allowed[index] == expected, "Filter changed a previous denial or selected the wrong provider");
+				const bool expected = originallyAllowed && (!handled || ((index == position) == active));
+				Require((allowed[index] != FALSE) == expected, "Filter changed a previous denial or selected the wrong provider");
 			}
 		}
 	}
@@ -89,15 +102,20 @@ namespace
 			SetEvent(stop);
 			worker.join();
 		}
+		HANDLE Connect()
+		{
+			Require(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0, "Broker did not signal readiness");
+			Require(WaitNamedPipeW(pipeName.c_str(), 3000), "ready Broker pipe is unavailable");
+			const auto pipe = CreateFileW(pipeName.c_str(), localfido::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
+				FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+			Require(pipe != INVALID_HANDLE_VALUE, "could not open test pipe");
+			return pipe;
+		}
 		json Call(json request)
 		{
 			request["version"] = localfido::kBrokerProtocolVersion;
 			auto data = request.dump();
-			Require(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0, "Broker did not signal readiness");
-			Require(WaitNamedPipeW(pipeName.c_str(), 3000), "ready Broker pipe is unavailable");
-			const auto pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-				FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-			Require(pipe != INVALID_HANDLE_VALUE, "could not open test pipe");
+			const auto pipe = Connect();
 			struct ClosePipe { HANDLE pipe; ~ClosePipe() { CloseHandle(pipe); } } close{ pipe };
 			DWORD mode = PIPE_READMODE_MESSAGE;
 			Require(SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr), "could not set pipe message mode");
@@ -125,7 +143,59 @@ namespace
 			{"assertion", { {"clientData", response.clientdata}, {"assertions", json::array({ assertion })} }} };
 	}
 
-	void CheckLifecycle(const std::filesystem::path& primary, const std::wstring& id)
+	void SetPolicy(HKEY root, PCWSTR name, DWORD enabled)
+	{
+		HKEY key = nullptr;
+		Require(root && root != HKEY_LOCAL_MACHINE && RegCreateKeyExW(root, POLICY_REGISTRY_PATH, 0, nullptr,
+			REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS, "create isolated policy");
+		const auto status = RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&enabled), sizeof(enabled));
+		RegCloseKey(key);
+		Require(status == ERROR_SUCCESS, "write isolated policy");
+	}
+
+	void CheckManagement(TestBroker& broker, Fixture& fixture, const json& owner, HKEY root)
+	{
+		auto change = owner;
+		change["op"] = "begin_registration";
+		change["label"] = "Another key";
+		change.erase("password");
+		auto submit = change;
+		submit["password"] = testPassword;
+		auto start = [&] {
+			auto challenge = broker.Call({ {"op", "begin_management"}, {"change", change} });
+			Require(challenge.at("enforced") && challenge.at("credentialIds").size() == 1, "management proof not scoped");
+			submit["proofId"] = challenge.at("sessionId");
+			submit["proof"] = FinishRequest(fixture, challenge).at("assertion");
+		};
+		SetPolicy(root, L"RequireKeyForManagement", 1);
+		Require(!broker.Call(submit).at("ok"), "management accepted a password alone");
+		start();
+		auto substitute = submit;
+		substitute["label"] = "Different key";
+		Require(!broker.Call(substitute).at("ok") && !broker.Call(submit).at("ok"), "changed or replayed intent accepted");
+		start();
+		substitute = submit;
+		substitute["op"] = "prepare_policy";
+		substitute["enabled"] = true;
+		Require(!broker.Call(substitute).at("ok"), "registration proof used for a policy change");
+		start();
+		substitute = submit;
+		substitute["proof"]["assertions"][0]["signature"] = "AA";
+		Require(!broker.Call(substitute).at("ok") && !broker.Call(submit).at("ok"), "invalid proof remained reusable");
+		start();
+		const auto valid = broker.Call(submit);
+		Require(valid.at("ok") && !broker.Call(submit).at("ok"), "valid management proof failed or was reusable");
+		broker.Call({ {"op", "cancel_session"}, {"sessionId", valid.at("registration").at("sessionId")} });
+		SetPolicy(root, L"RequireKeyForManagement", 0);
+		SetPolicy(root, L"RequireBackupKey", 1);
+		auto enable = owner;
+		enable["op"] = "prepare_policy";
+		enable["enabled"] = true;
+		Require(!broker.Call(enable).at("ok"), "single key accepted under backup policy");
+		SetPolicy(root, L"RequireBackupKey", 0);
+	}
+
+	void CheckLifecycle(const std::filesystem::path& primary, const std::wstring& id, HKEY root)
 	{
 		std::wstring username, sid, computer;
 		Require(localfido::GetCurrentProcessUser(username, sid) && localfido::ResolveLocalSid(sid, username, computer),
@@ -161,12 +231,25 @@ namespace
 		};
 		{
 			TestBroker broker(primary, id);
+			const auto stalled = broker.Connect();
+			auto progress = std::async(std::launch::async, [&] { return broker.Call(status); });
+			const bool independent = progress.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+			CloseHandle(stalled);
+			Require(independent && progress.get().at("ok"), "one silent client blocked Broker traffic");
 			auto request = owner;
 			request["op"] = "begin_registration";
 			request["label"] = "Backup";
 			auto rejected = request;
 			rejected["password"] = "incorrect";
 			Require(!broker.Call(rejected).at("ok"), "registration accepted an incorrect password");
+			for (const auto& field : { "sid", "username", "password" })
+			{
+				rejected = request;
+				rejected[field] = request.at(field).get<std::string>() + std::string("\0tail", 5);
+				Require(!broker.Call(rejected).at("ok"), "embedded NUL accepted in management identity");
+				rejected[field] = json::array();
+				Require(!broker.Call(rejected).at("ok"), "management accepted untyped fields");
+			}
 			const auto started = broker.Call(request);
 			if (!started.at("ok").get<bool>()) throw std::runtime_error("registration failed: " + started.value("error", ""));
 			const auto& registration = started.at("registration");
@@ -181,6 +264,7 @@ namespace
 			const auto enrolled = broker.Call(status);
 			Require(enrolled.at("found") && !enrolled.at("enforced") && enrolled.at("credentials").at(0).at("credentialId") == credentialId,
 				"enrolled credential not found");
+			CheckManagement(broker, fixture, owner, root);
 			policy(broker, true);
 			const auto challenge = broker.Call({ {"op", "begin_auth"}, {"sid", target} });
 			Require(broker.Call(FinishRequest(fixture, challenge, 1)).at("ok").get<bool>(), "counter update failed");
@@ -333,11 +417,24 @@ namespace
 			selected = broker.Call(test);
 			Require(broker.Call(FinishRequest(fixture, selected)).at("ok").get<bool>(), "selected key rejected");
 			auto invalid = test;
+			invalid.erase("credentialId");
+			Require(!broker.Call(invalid).at("ok"), "test without an explicit key accepted");
+			invalid["credentialId"] = "";
+			Require(!broker.Call(invalid).at("ok"), "empty key silently selected all credentials");
 			invalid["credentialId"] = "unknown";
 			Require(!broker.Call(invalid).at("ok"), "missing key silently fell back to any key");
 			selected = broker.Call(test);
 			broker.Call({ {"op", "cancel_session"}, {"sessionId", selected.at("sessionId")} });
 			Require(!broker.Call(FinishRequest(fixture, selected)).at("ok"), "cancelled session still usable");
+			auto racing = FinishRequest(fixture, broker.Call(test));
+			auto first = std::async(std::launch::async, [&] { return broker.Call(racing).at("ok").get<bool>(); });
+			const bool second = broker.Call(racing).at("ok").get<bool>();
+			Require(first.get() != second, "concurrent submissions did not consume exactly one session");
+			std::vector<json> sessions;
+			for (int index = 0; index < 32; ++index) sessions.push_back(broker.Call(test).at("sessionId"));
+			Require(!broker.Call(test).at("ok"), "caller session quota not enforced");
+			for (const auto& session : sessions)
+				Require(broker.Call({ {"op", "cancel_session"}, {"sessionId", session} }).at("ok").get<bool>(), "cancel failed");
 			auto request = test;
 			request["requestApproval"] = true;
 			const auto approval = broker.Call(request).at("approvalId");
@@ -365,7 +462,11 @@ namespace
 			Require(!broker.Call(status).at("ok") && !broker.Call(begin).at("ok"), "read failure reported as disabled");
 			WriteVault(primary, vault);
 			Require(broker.Call(status).at("enforced").get<bool>(), "Broker did not recover after primary restored");
+			const auto idle = broker.Connect();
+			const auto stopping = GetTickCount64();
 			broker.Stop();
+			CloseHandle(idle);
+			Require(GetTickCount64() - stopping < 3000, "shutdown waited for idle clients");
 			Require(broker.result == ERROR_SUCCESS, "Broker stop failed");
 		}
 		{
@@ -450,6 +551,7 @@ namespace
 		}
 		Require(RegOverridePredefKey(HKEY_LOCAL_MACHINE, root) == ERROR_SUCCESS, "could not redirect HKLM");
 		Require(!RegistryReader::FilterEnabled().has_value(), "missing policy key classified as disabled");
+		Require(localfido::SignInPolicy::Read().useFido, "missing policy enabled native fallback");
 		Require(RegCreateKeyExW(root, CONFIG_REGISTRY_PATH, 0, nullptr, REG_OPTION_VOLATILE,
 			KEY_ALL_ACCESS, nullptr, &policy, nullptr) == ERROR_SUCCESS, "could not create test policy");
 		Require(!RegistryReader::FilterEnabled().has_value(), "missing policy value classified as disabled");
@@ -468,22 +570,37 @@ namespace
 		Require(store.ValidateMaintenance() != ERROR_SUCCESS, "invalid policy allowed maintenance");
 		setPolicy(REG_DWORD, 0);
 		Require(RegistryReader::FilterEnabled() == false, "explicitly disabled policy rejected");
+		Require(localfido::SignInPolicy::Read().useFido, "missing SID list enabled native fallback");
 		Require(store.ValidateMaintenance() != ERROR_SUCCESS, "maintenance accepted an unknown SID policy");
+		Require(!RegistryReader::AllowsPasswordOnly(L"S-1-5-18"), "missing SID policy allowed password only");
 		auto setSids = [&](const wchar_t* value, DWORD bytes)
 		{
 			Require(RegSetValueExW(policy, ENFORCED_SIDS_REGISTRY_VALUE, 0, REG_MULTI_SZ,
 				reinterpret_cast<const BYTE*>(value), bytes) == ERROR_SUCCESS, "could not set test SID policy");
 		};
 		setSids(L"S-1-5-18\0", sizeof(L"S-1-5-18\0"));
+		Require(localfido::SignInPolicy::Read().useFido, "contradictory policy enabled native fallback");
 		Require(store.ValidateMaintenance() != ERROR_SUCCESS, "maintenance accepted contradictory policy");
+		Require(!RegistryReader::AllowsPasswordOnly(L"S-1-5-19"), "contradictory policy allowed password only");
+		setPolicy(REG_DWORD, 1);
+		Require(!RegistryReader::AllowsPasswordOnly(L"S-1-5-18") && RegistryReader::AllowsPasswordOnly(L"S-1-5-19"),
+			"enforced SID check did not distinguish local users");
+		setSids(L"bad\0", sizeof(L"bad\0"));
+		Require(!RegistryReader::AllowsPasswordOnly(L"S-1-5-19"), "malformed SID allowed password only");
+		setSids(L"S-1-5-18\0\0S-1-5-19\0", sizeof(L"S-1-5-18\0\0S-1-5-19\0"));
+		Require(!RegistryReader::AllowsPasswordOnly(L"S-1-5-19"), "ignored hidden SID after extra terminator");
+		setPolicy(REG_DWORD, 0);
 		setSids(L"", sizeof(L""));
+		Require(localfido::SignInPolicy::Read().useFido, "truncated SID list enabled native fallback");
 		Require(store.ValidateMaintenance() != ERROR_SUCCESS, "maintenance accepted a truncated SID policy");
 		setSids(L"\0", sizeof(L"\0"));
+		Require(!localfido::SignInPolicy::Read().useFido, "empty MFA policy suppressed native providers");
+		Require(RegistryReader::AllowsPasswordOnly(L"S-1-5-18"), "valid disabled policy rejected");
 		Require(store.ValidateMaintenance() == ERROR_SUCCESS, "disabled policy blocked maintenance");
 		std::filesystem::rename(primary, backup);
 		Require(store.ValidateMaintenance() != ERROR_SUCCESS, "maintenance accepted a missing primary");
 		std::filesystem::rename(backup, primary);
-		CheckLifecycle(primary, id);
+		CheckLifecycle(primary, id, root);
 		std::filesystem::remove(backup);
 		WriteVault(primary, emptyVault);
 		CheckBroker(primary, id, emptyVault);
@@ -541,6 +658,7 @@ int main()
 		BrokerService service;
 		RequireRejected(service, "", "invalid request size");
 		RequireRejected(service, "{", "invalid request JSON");
+		RequireRejected(service, std::string(64, '[') + std::string(64, ']'), "nesting limit");
 		RequireRejected(service, R"({"version":999,"op":"status"})", "unsupported Broker protocol version");
 		RequireRejected(service, R"({"version":1.5,"op":"status"})", "unsupported Broker protocol version");
 		RequireRejected(service, R"({"version":1,"op":"status"})", "identify pipe caller");

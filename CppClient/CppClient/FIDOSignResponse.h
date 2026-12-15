@@ -27,8 +27,6 @@ struct FIDOAssertionData
 	std::string authenticatordata;
 	std::string signaturedata;
 	std::string userHandle;
-	std::string username;
-	std::string displayName;
 };
 
 struct FIDOSignResponse

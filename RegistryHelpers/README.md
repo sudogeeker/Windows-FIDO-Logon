@@ -1,4 +1,22 @@
-# Manual registration reference
+# Machine policy and deployment
+
+No registry changes or templates are needed to turn on interactive remote and Windows credential prompt protection. Enable MFA for the intended local account in Manager. Until at least one account is enforced, Windows retains its native providers. With enforcement active, provider selection is machine-wide, but the Broker checks each account separately.
+
+Administrators can copy `WindowsFidoLogon.admx` and `en-US\WindowsFidoLogon.adml` into the corresponding paths under `%SystemRoot%\PolicyDefinitions` or their Group Policy central store. Use **Computer Configuration → Administrative Templates → Windows FIDO Logon**. The settings are `REG_DWORD` values under the 64-bit `HKLM\SOFTWARE\Policies\WindowsFidoLogon` key.
+
+| Value | Not configured | Effect when enabled (`1`) |
+| --- | --- | --- |
+| `ProtectRdp` | On | Protect host-side remote interactive logon and unlock when Windows invokes LogonUI. |
+| `ProtectCredUI` | On | Protect applicable Windows credential prompts, including UAC that asks for credentials. |
+| `UseHostUsbForRdp` | Off | Use a host-accessible USB key instead of Windows WebAuthn for remote logon/unlock only. |
+| `RequireBackupKey` | Off | Require two registered credentials to enable and retain enforcement. |
+| `RequireKeyForManagement` | Off | Require proof from an existing key for management changes when keys already exist. |
+
+**Disabled** (`0`) excludes only that policy. For the first two policies, deleting a value restores protection; unreadable or malformed values do not disable it. These policies do not change NLA or enable redirection. A generic prompt or yes/no UAC consent does not ask this provider for Windows credentials.
+
+Run `.\RegistryHelpers\Test-Deployment.ps1` in 64-bit PowerShell on a test host to inspect registration, published MFA state, policy, NLA and WebAuthn prerequisites without changing them. The check reports configuration errors; it cannot confirm that the secure desktop can reach a key. Test the exact client/host, privilege level and recovery path before enabling MFA. See the [Windows acceptance matrix](../doc/test-plan.md#remote-desktop-and-windows-credential-prompts).
+
+## Registration reference
 
 The MSI is the supported registration path. It installs these x64 COM classes:
 

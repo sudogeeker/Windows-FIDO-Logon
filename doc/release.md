@@ -12,16 +12,18 @@ Install Visual Studio 2022 with the v143 x64 C++ toolset and a Windows 10/11 SDK
 
 ## Installer identity and upgrades
 
-The MSI product family uses the permanent UpgradeCode `842EA4D9-6E63-4D18-9217-A4DBD1ED8728`. Do not change it or existing component GUIDs for routine releases. ProductCode and PackageCode are generated for each build. `AllowSameVersionUpgrades="yes"` detects equal-version products, but does not guarantee replacement of equal-version files. Keep `VERSION_REVISION` at zero and increment the three-part version for every release. For 1.0.6 the four runtime files must report `1.0.6.0`.
+The MSI product family uses the permanent UpgradeCode `842EA4D9-6E63-4D18-9217-A4DBD1ED8728`. Do not change it or existing component GUIDs for routine releases. ProductCode and PackageCode are generated for each build. `AllowSameVersionUpgrades="yes"` detects equal-version products, but does not guarantee replacement of equal-version files. Keep `VERSION_REVISION` at zero and increment the three-part version for every release. For 1.1.0 the four runtime files must report `1.1.0.0`.
 
-Disable MFA in Manager for **every enforced local account** before maintenance. In 1.0.6, repair, upgrade and uninstall reject enabled or unknown policy, including silent setup. The installer also revalidates the enforced-SID list and primary vault after the service stops. Only a fresh installation may lack policy. Upgrades preserve the RP ID and keys. These checks do not retroactively change an older cached MSI.
+Disable MFA in Manager for **every enforced local account** before maintenance. In 1.1.0, repair, upgrade and uninstall reject enabled or unknown policy, including silent setup. The installer also revalidates the enforced-SID list and primary vault after the service stops. Only a fresh installation may lack policy. Upgrades preserve the RP ID and keys. These checks do not retroactively change an older cached MSI.
+
+Before re-enabling MFA, validate the [default remote and credential prompt policies](../RegistryHelpers/README.md) and the console recovery path. Unlike 1.0.5, enabling MFA now also affects host-side remote interactive sign-in and eligible Windows credential prompts without a separate opt-in. Do not disable NLA to accommodate a missing prompt or unavailable key.
 
 If status is unknown, stop maintenance. Preserve the primary, backups and installer/service logs. If the primary is intact, restore Broker availability and refresh Manager so the Broker can reconcile policy. If the primary is damaged or missing, use the prepared offline recovery procedure and an independently verified **current** copy for that machine. Do not clear registry values, initialize a replacement vault or substitute an unverified `.bak` to get past setup.
 
-In an isolated VM, upgrade the tagged 1.0.5 installation using the tested 1.0.6 MSI. Reboot if requested, then compare the installed files to the build and embedded payloads:
+In an isolated VM, upgrade the tagged 1.0.5 installation using the tested 1.1.0 MSI. Reboot if requested, then compare the installed files to the build and embedded payloads:
 
 ```powershell
-.\Tests\verify-msi.ps1 -MsiPath .\dist\WindowsFidoLogon-1.0.6-x64.msi -WixRoot C:\tools\wix314 -BuildDirectory .\bin\x64\Release -InstalledDirectory "$env:ProgramFiles\Windows FIDO Logon"
+.\Tests\verify-msi.ps1 -MsiPath .\dist\WindowsFidoLogon-1.1.0-x64.msi -WixRoot C:\tools\wix314 -BuildDirectory .\bin\x64\Release -InstalledDirectory "$env:ProgramFiles\Windows FIDO Logon"
 ```
 
 Use the actual installation directory if customized. Check that exactly one product remains and that the RP ID and registered keys are unchanged. Record hashes and the results of the [Windows acceptance tests](test-plan.md) for that build.
@@ -30,6 +32,6 @@ Use the actual installation directory if customized. Check that exactly one prod
 
 `.github/workflows/build-release.yml` runs on every push, pull request, manual dispatch, and `v*` tag. Action dependencies are pinned to immutable commits. The workflow downloads the official WiX archive and validates its hash before use.
 
-The tag must exactly equal the three-part source version, for example `v1.0.6`. A tag build runs the same tests and audits as other builds, creates a GitHub artifact provenance attestation, and publishes the MSI and checksum with GitHub CLI. No signing secrets or Authenticode certificate are required.
+The tag must exactly equal the three-part source version, for example `v1.1.0`. A tag build runs the same tests and audits as other builds, creates a GitHub artifact provenance attestation, and publishes the MSI and checksum with GitHub CLI. No signing secrets or Authenticode certificate are required.
 
 All current CI artifacts, including tag releases, are unsigned. Windows can therefore display an unknown-publisher warning. Treat them as test artifacts until you have independently verified the published SHA-256 checksum and GitHub provenance, completed the hardware/recovery test plan, and accepted the unsigned-code deployment risk. The provenance attestation identifies the GitHub workflow build; it is not an Authenticode signature and does not make Windows trust the binaries.

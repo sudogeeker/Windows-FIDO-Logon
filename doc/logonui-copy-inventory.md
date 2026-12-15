@@ -1,8 +1,8 @@
 # LogonUI 文案精修清单
 
-更新日期：2026-09-15。下表为本轮精简后的源码文案；编号沿用首次盘点，便于继续逐条讨论。
+更新日期：2026-12-15。下表为本轮精简后的源码文案；编号沿用首次盘点，便于继续逐条讨论。
 
-范围：本项目 Credential Provider 的登录、解锁界面。Windows 自带系统文案不在本仓库中。英文和简体中文共用同一份 UiTextId 表，其中 SelectUserAndPassword 保留为空；Subtitle 仅为字段描述标签；产品大标题隐藏。
+范围：本项目 Credential Provider 的本地和远程交互登录、解锁以及适用的 Windows 凭据提示。Windows 自带系统文案不在本仓库中。英文和简体中文共用同一份 UiTextId 表，其中 SelectUserAndPassword 保留为空；Subtitle 仅为字段描述标签；产品大标题隐藏。
 
 ## 当前文案
 
@@ -21,20 +21,27 @@
 | L11 | ChangePasswordButton | 修改密码 | Change password |
 | M02 | SelectUserAndPasswordPrompt | 请输入本地用户名和密码。 | Enter your local username and password. |
 | M03 | LocalAccountsOnly | 仅支持本地账户。 | Local accounts only. |
-| M04 | SignInVerificationUnavailable | 无法启动登录验证。 | Unable to start sign-in verification. |
-| M05 | MfaPolicyUnavailable | 无法验证 MFA 策略。 | Unable to verify MFA policy. |
+| M04 | SignInVerificationUnavailable | 暂时无法验证。请重试或联系管理员。 | Verification is unavailable. Try again or contact your administrator. |
+| M05 | MfaPolicyUnavailable | 无法检查此账户的安全设置，请重试。 | Could not check the security settings for this account. Try again. |
 | M06 | PreparingWindowsSignIn | 正在准备 Windows 登录… | Preparing Windows sign-in… |
 | M07 | NoSecurityKeyDetected | 未检测到兼容的 USB 安全密钥。 | No compatible USB security key was detected. |
 | M09 | EnterPinAndTouch | 请输入安全密钥 PIN。 | Enter the security key PIN. |
 | M10 | TouchKey | 请触摸安全密钥。 | Touch your security key. |
 | M11 | KeyVerificationFailed | 安全密钥验证失败。 | Security key verification failed. |
-| M12 | KeyVerificationIncomplete | 安全密钥验证未能完成。 | Security-key verification could not be completed. |
-| M13 | KeyVerified | 正在登录… | Signing in… |
+| M12 | KeyVerificationIncomplete | 未能完成安全密钥验证，请重试。 | Could not complete security key verification. Try again. |
+| M13 | KeyVerified | 安全密钥已验证。 | Security key verified. |
 | M14 | PasswordUpdateFailed | 无法完成密码修改。 | Unable to complete the password change. |
 | M15 | PasswordMustChange | 请修改 Windows 密码。 | Your Windows password must be changed. |
 | M16 | PasswordVerificationFailed | 密码验证失败。 | Password verification failed. |
 | M17 | SignInFailed | 登录失败。 | Sign-in failed. |
 | M18 | EnterPasswordPrompt | 请输入 Windows 密码。 | Enter your Windows password. |
+| M19 | KeyVerificationExpired | 安全密钥验证超时，请重试。 | Security key verification timed out. Try again. |
+| M20 | WindowsKeyPrompt | 请按照 Windows 提示验证安全密钥。 | Follow the Windows prompt to verify your security key. |
+| M21 | WindowsKeyUnavailable | Windows 无法验证安全密钥。请确认密钥已连接，然后重试。 | Windows could not verify your security key. Make sure it is connected and try again. |
+| M22 | RemoteKeyUnavailable | Windows 无法在此次远程连接中验证安全密钥。请联系管理员。 | Windows could not verify your security key in this remote session. Contact your administrator. |
+| M23 | KeyVerificationCancelled | 已取消安全密钥验证。 | Security key verification was canceled. |
+| M24 | AccountNotAllowed | 请选择允许执行此操作的本地账户。 | Choose a local account allowed for this request. |
+| M25 | WindowsPromptUnavailable | Windows 无法在此处显示安全密钥验证提示。请联系管理员。 | Windows cannot show the security key prompt here. Contact your administrator. |
 | L12 | ProviderLabel | 密码和安全密钥 | Password and security key |
 
 ## 显示与重试行为
@@ -61,6 +68,8 @@
 ## 触发条件说明
 
 - M06 在交给 Windows 验证密码前显示，不表示密码已通过。
+- M13 仅确认密钥验证成功，不表示密码正确、登录成功或已获管理员批准。
+- M20 提示用户跟随自动出现的 Windows 对话框操作，无需手动打开其他应用。M22 仅用于远程会话，不推断是客户端、主机还是密钥导致失败。
 - M07 表示没有枚举到可用的 USB FIDO2/ES256 设备，不推断账户的注册状态。
 - M04 和 M12 均覆盖多种 Broker、传输或验证故障，因此不归因于单一策略或服务拒绝。
 - M14 覆盖新密码为空、不一致及其他密码修改打包失败；M16 仅在 Windows 返回明确的 `STATUS_WRONG_PASSWORD` 时显示，但文案不将其扩展为其他结论。

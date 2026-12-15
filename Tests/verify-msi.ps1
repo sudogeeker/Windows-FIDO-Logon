@@ -26,6 +26,8 @@ try {
         'A95D1C6B-8D9C-4E0F-A60D-CA6B569E28AD',
         '54B25B17-C7AE-4C2B-B3C4-E3B29A73D9B1',
         'SafeBoot\Minimal',
+        'Services\EventLog\Application\WindowsFidoLogonBroker',
+        'EventMessageFile',
         'CurrentMajorVersionNumber',
         'WINDOWSMAJORVERSION = "#10"',
         'MfaFilterEnabledSearch',
@@ -78,7 +80,7 @@ try {
             ($replacement[0].Attributes -band 0x200) -eq 0 -or ($replacement[0].Attributes -band 0x2) -ne 0) {
             throw 'MSI must replace older products and equal-version rebuilds in the same family.'
         }
-        foreach ($oldVersion in @('1.0.0', '1.0.1', '1.0.5', $product.Version)) {
+        foreach ($oldVersion in @('1.0.0', '1.0.1', '1.0.5', '1.0.6', $product.Version)) {
             if ([version]$oldVersion -gt [version]$replacement[0].Maximum -or
                 ($replacement[0].Minimum -and [version]$oldVersion -lt [version]$replacement[0].Minimum)) {
                 throw "MSI replacement range misses version $oldVersion."

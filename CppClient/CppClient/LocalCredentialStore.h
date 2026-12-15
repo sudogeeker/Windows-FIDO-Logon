@@ -22,8 +22,6 @@ namespace localfido
 		bool SetEnforced(Vault& vault, const std::wstring& sid, bool enforced, DWORD* error = nullptr);
 		bool RefreshLocalAccounts(DWORD* error = nullptr, Vault* snapshot = nullptr);
 
-		static bool IsSidEnforced(const std::wstring& sid);
-		static std::vector<std::wstring> ReadEnforcedSids();
 		static std::wstring DefaultStorePath();
 
 	private:

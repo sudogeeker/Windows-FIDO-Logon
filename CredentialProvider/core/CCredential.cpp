@@ -7,8 +7,10 @@
 
 #include "Convert.h"
 #include "LocalAccount.h"
-#include "LocalCredentialStore.h"
-#include "Logger.h"
+#include "RegistryReader.h"
+#include "Secret.h"
+#include "SignIn.h"
+#include "WindowsAssertion.h"
 #include "Localization.h"
 #include "Mode.h"
 #include "guid.h"
@@ -20,24 +22,11 @@
 #include <new>
 #include <utility>
 
-namespace
-{
-	void ClearPackedSerialization(CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* serialization)
-	{
-		if (!serialization || !serialization->rgbSerialization) return;
-		SecureZeroMemory(serialization->rgbSerialization, serialization->cbSerialization);
-		CoTaskMemFree(serialization->rgbSerialization);
-		serialization->rgbSerialization = nullptr;
-		serialization->cbSerialization = 0;
-	}
-}
-
 CCredential::CCredential(std::shared_ptr<Configuration> configuration) : _configuration(std::make_unique<Configuration>())
 {
 	// Copy only settings; secrets, mode and event ownership are per credential.
-	_configuration->debugLog = configuration->debugLog;
-	_configuration->noDefault = configuration->noDefault;
 	_configuration->isRemoteSession = configuration->isRemoteSession;
+	_configuration->useHostUsb = configuration->useHostUsb;
 	_configuration->provider.scenario = configuration->provider.scenario;
 	_configuration->provider.flags = configuration->provider.flags;
 	DllAddRef();
@@ -46,60 +35,15 @@ CCredential::CCredential(std::shared_ptr<Configuration> configuration) : _config
 CCredential::~CCredential()
 {
 	UnAdvise();
-	for (DWORD index = 0; index < FID_NUM_FIELDS; ++index)
-	{
-		if (_strings[index])
-		{
-			if (_descriptors[index].cpft == CPFT_PASSWORD_TEXT)
-				SecureZeroMemory(_strings[index], (wcslen(_strings[index]) + 1) * sizeof(wchar_t));
-			CoTaskMemFree(_strings[index]);
-		}
-		CoTaskMemFree(_descriptors[index].pszLabel);
-	}
+	if (_challenge) _broker.CancelSession(_challenge->sessionId);
 	DllRelease();
 }
 
-HRESULT CCredential::ReplaceFieldString(PWSTR& destination, PCWSTR source)
+HRESULT CCredential::Initialize(PCWSTR username, PCWSTR userSid)
 {
-	PWSTR replacement = nullptr;
-	const HRESULT status = SHStrDupW(source ? source : L"", &replacement);
-	if (FAILED(status)) return status;
-	if (destination)
-	{
-		SecureZeroMemory(destination, (wcslen(destination) + 1) * sizeof(wchar_t));
-		CoTaskMemFree(destination);
-	}
-	destination = replacement;
-	return S_OK;
-}
-
-HRESULT CCredential::Initialize(const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR* descriptors,
-	const FIELD_STATE_PAIR* states, PCWSTR username, PCWSTR domain, PCWSTR password, PCWSTR userSid)
-{
-	if (!descriptors || !states) return E_INVALIDARG;
-	for (DWORD index = 0; index < FID_NUM_FIELDS; ++index)
-	{
-		HRESULT status = FieldDescriptorCopy(descriptors[index], &_descriptors[index]);
-		if (FAILED(status)) return status;
-		_states[index] = states[index];
-		status = ReplaceFieldString(_strings[index], L"");
-		if (FAILED(status)) return status;
-	}
+	if ((username == nullptr) != (userSid == nullptr)) return E_INVALIDARG;
 	_configuration->credential.username = username ? username : L"";
-	_configuration->credential.domain = domain ? domain : L"";
-	_configuration->credential.password = password ? password : L"";
 	_userSid = userSid ? userSid : L"";
-	const std::pair<FIELD_ID, PCWSTR> values[] = {
-		{ FID_SMALL_TEXT, L"" },
-		{ FID_USERNAME, _configuration->credential.username.c_str() },
-		{ FID_PASSWORD, _configuration->credential.password.c_str() },
-		{ FID_PROVIDER_LABEL, UiText(UiTextId::ProviderLabel) }
-	};
-	for (const auto& value : values)
-	{
-		const HRESULT status = ReplaceFieldString(_strings[value.first], value.second);
-		if (FAILED(status)) return status;
-	}
 	return SetMode(Mode::USERNAME_PASSWORD);
 }
 
@@ -161,7 +105,20 @@ HRESULT CCredential::GetFieldState(DWORD field, CREDENTIAL_PROVIDER_FIELD_STATE*
 HRESULT CCredential::GetStringValue(DWORD field, PWSTR* value)
 {
 	if (field >= FID_NUM_FIELDS || !value) return E_INVALIDARG;
-	return SHStrDupW(_strings[field] ? _strings[field] : L"", value);
+	const auto& fields = _configuration->credential;
+	switch (field)
+	{
+	case FID_LARGE_TEXT:
+	case FID_USERNAME: return SHStrDupW(fields.username.c_str(), value);
+	case FID_PASSWORD: return SHStrDupW(fields.password.c_str(), value);
+	case FID_FIDO_PIN: return SHStrDupW(fields.fidoPin.c_str(), value);
+	case FID_NEW_PASS_1: return SHStrDupW(fields.newPassword1.c_str(), value);
+	case FID_NEW_PASS_2: return SHStrDupW(fields.newPassword2.c_str(), value);
+	case FID_PROVIDER_LABEL: return SHStrDupW(UiText(UiTextId::ProviderLabel), value);
+	case FID_SMALL_TEXT: return SHStrDupW(_status, value);
+	case FID_SUBMIT_BUTTON: return SHStrDupW(_submitLabel, value);
+	default: return SHStrDupW(L"", value);
+	}
 }
 
 HRESULT CCredential::GetBitmapValue(DWORD field, HBITMAP* bitmap)
@@ -202,16 +159,21 @@ HRESULT CCredential::SetStringValue(DWORD field, PCWSTR value)
 		if (_configuration->credential.username != value) FullReset();
 		target = &_configuration->credential.username;
 		break;
-	case FID_PASSWORD: target = &_configuration->credential.password; break;
+	case FID_PASSWORD:
+		if ((_authorizedUntil || _challenge || _submitted || _passwordChangeAuthorized) &&
+			_configuration->credential.password != value) FullReset();
+		target = &_configuration->credential.password;
+		break;
 	case FID_FIDO_PIN: target = &_configuration->credential.fidoPin; break;
 	case FID_NEW_PASS_1: target = &_configuration->credential.newPassword1; break;
 	case FID_NEW_PASS_2: target = &_configuration->credential.newPassword2; break;
 	default: return E_INVALIDARG;
 	}
-	if (_descriptors[field].cpft == CPFT_PASSWORD_TEXT && !target->empty())
-		SecureZeroMemory(target->data(), target->size() * sizeof(wchar_t));
-	*target = value;
-	return ReplaceFieldString(_strings[field], value);
+	if (field != FID_USERNAME) ClearSecret(*target);
+	if (wcslen(value) > (field == FID_FIDO_PIN ? 63u : 256u)) return E_INVALIDARG;
+	try { *target = value; }
+	catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+	return S_OK;
 }
 
 HRESULT CCredential::SetComboBoxSelectedValue(DWORD, DWORD)
@@ -219,11 +181,11 @@ HRESULT CCredential::SetComboBoxSelectedValue(DWORD, DWORD)
 	return E_NOTIMPL;
 }
 
-void CCredential::SetStatus(const std::wstring& text, IQueryContinueWithStatus* query)
+void CCredential::SetStatus(PCWSTR text, IQueryContinueWithStatus* query)
 {
-	ReplaceFieldString(_strings[FID_SMALL_TEXT], text.c_str());
-	if (query) query->SetStatusMessage(text.c_str());
-	if (_events) _events->SetFieldString(EventCredential(), FID_SMALL_TEXT, text.c_str());
+	_status = text;
+	if (query) query->SetStatusMessage(text);
+	if (_events) _events->SetFieldString(EventCredential(), FID_SMALL_TEXT, text);
 }
 
 HRESULT CCredential::SetMode(Mode mode)
@@ -236,6 +198,8 @@ HRESULT CCredential::SetMode(Mode mode)
 		_states[index] = requested[index];
 		if (mode == Mode::USERNAME_PASSWORD && !_userSid.empty())
 		{
+			if (index == FID_LARGE_TEXT && (_configuration->provider.scenario == CPUS_CREDUI || _configuration->isRemoteSession))
+				_states[index].cpfs = CPFS_DISPLAY_IN_BOTH;
 			if (index == FID_USERNAME) _states[index] = { CPFS_HIDDEN, CPFIS_NONE };
 			if (index == FID_PASSWORD) _states[index].cpfis = CPFIS_FOCUSED;
 		}
@@ -245,13 +209,11 @@ HRESULT CCredential::SetMode(Mode mode)
 			_events->SetFieldInteractiveState(EventCredential(), index, _states[index].cpfis);
 		}
 	}
-	const PCWSTR submitLabel = mode == Mode::FIDO ? UiText(UiTextId::VerifyKeyButton) :
+	_submitLabel = mode == Mode::FIDO ? UiText(UiTextId::VerifyKeyButton) :
 		(mode == Mode::CHANGE_PASSWORD ? UiText(UiTextId::ChangePasswordButton) : UiText(UiTextId::ContinueButton));
-	const HRESULT status = ReplaceFieldString(_strings[FID_SUBMIT_BUTTON], submitLabel);
-	if (FAILED(status)) return status;
 	if (_events)
 	{
-		_events->SetFieldString(EventCredential(), FID_SUBMIT_BUTTON, submitLabel);
+		_events->SetFieldString(EventCredential(), FID_SUBMIT_BUTTON, _submitLabel);
 		DWORD adjacentTo = FID_PASSWORD;
 		GetSubmitButtonValue(FID_SUBMIT_BUTTON, &adjacentTo);
 		_events->SetFieldSubmitButton(EventCredential(), FID_SUBMIT_BUTTON, adjacentTo);
@@ -261,9 +223,17 @@ HRESULT CCredential::SetMode(Mode mode)
 
 void CCredential::ResetMfa()
 {
-	_mfaComplete = false;
-	_challenge.reset();
-	_devices.clear();
+	_authorizedUntil = 0;
+	_keyVerified = false;
+	_submitted = false;
+	_passwordChangeAuthorized = false;
+	if (_challenge)
+	{
+		auto session = std::move(_challenge->sessionId);
+		_challenge.reset();
+		_broker.CancelSession(session);
+	}
+	_sid.clear();
 	_selectedDevice.reset();
 	ClearPin();
 	SetStatus(L"", nullptr);
@@ -271,12 +241,7 @@ void CCredential::ResetMfa()
 
 void CCredential::ClearPin()
 {
-	if (!_configuration->credential.fidoPin.empty())
-		SecureZeroMemory(_configuration->credential.fidoPin.data(), _configuration->credential.fidoPin.size() * sizeof(wchar_t));
-	_configuration->credential.fidoPin.clear();
-	// Clear the existing buffer without allocating, then clear LogonUI's copy.
-	if (_strings[FID_FIDO_PIN])
-		SecureZeroMemory(_strings[FID_FIDO_PIN], (wcslen(_strings[FID_FIDO_PIN]) + 1) * sizeof(wchar_t));
+	ClearSecret(_configuration->credential.fidoPin);
 	if (_events) _events->SetFieldString(EventCredential(), FID_FIDO_PIN, L"");
 }
 
@@ -287,10 +252,24 @@ HRESULT CCredential::Disconnect()
 
 HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 {
+	try { return Authenticate(query); }
+	catch (...)
+	{
+		FullReset();
+		SetStatus(UiText(UiTextId::SignInVerificationUnavailable), query);
+		return E_FAIL;
+	}
+}
+
+HRESULT CCredential::Authenticate(IQueryContinueWithStatus* query)
+{
 	if (_retired) return E_UNEXPECTED;
+	if (_submitted) return E_UNEXPECTED;
+	_authorizedUntil = 0;
+	const auto keepGoing = [query] { return !query || query->QueryContinue() == S_OK; };
 	auto cancelled = [&]()
 	{
-		if (query && query->QueryContinue() != S_OK)
+		if (!keepGoing())
 		{
 			FullReset();
 			return true;
@@ -301,8 +280,7 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 	auto expired = [&]()
 	{
 		if (!_challenge || !_challenge->request.deadlineMs || GetTickCount64() < _challenge->request.deadlineMs) return false;
-		ResetMfa();
-		SetMode(Mode::USERNAME_PASSWORD);
+		FullReset();
 		SetStatus(UiText(UiTextId::KeyVerificationExpired), query);
 		return true;
 	};
@@ -317,6 +295,7 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 
 	if (!_challenge)
 	{
+		_keyVerified = false;
 		std::wstring username, computer, sid;
 		DWORD accountError = ERROR_SUCCESS;
 		if (!localfido::ResolveLocalAccount(_configuration->credential.username, username, computer, sid, &accountError))
@@ -324,58 +303,79 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 			SetStatus(UiText(UiTextId::LocalAccountsOnly), query);
 			return HRESULT_FROM_WIN32(accountError);
 		}
-		if (!_userSid.empty() && _wcsicmp(sid.c_str(), _userSid.c_str()) != 0)
+		if ((!_userSid.empty() && _wcsicmp(sid.c_str(), _userSid.c_str()) != 0) ||
+			!localfido::PermittedCredUiUser(_configuration->provider.flags, username, sid))
 		{
 			FullReset();
-			SetStatus(UiText(UiTextId::SignInFailed), query);
+			SetStatus(UiText(UiTextId::AccountNotAllowed), query);
 			return E_ACCESSDENIED;
 		}
 		_configuration->credential.username = username;
-		_configuration->credential.domain = computer;
 		_sid = sid;
 		localfido::AuthenticationChallenge challenge;
 		std::wstring brokerError;
 		if (!_broker.BeginAuthentication(sid, challenge, brokerError))
 		{
-			// The Broker is the authoritative policy and challenge endpoint. A
-			// transport or policy-read failure must never become password-only
-			// authentication, because a failed local registry read could otherwise
-			// be interpreted as "not enforced".
+			FullReset();
 			SetStatus(UiText(UiTextId::SignInVerificationUnavailable), query);
 			return E_ACCESSDENIED;
 		}
-		if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		if (!challenge.enforced)
 		{
-			if (localfido::LocalCredentialStore::IsSidEnforced(sid))
+			if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+			if (!RegistryReader::AllowsPasswordOnly(sid))
 			{
+				FullReset();
 				SetStatus(UiText(UiTextId::MfaPolicyUnavailable), query);
 				return E_ACCESSDENIED;
 			}
-			_mfaComplete = true;
-			SetStatus(UiText(UiTextId::PreparingWindowsSignIn), query);
+			_authorizedUntil = GetTickCount64() + 15000;
+			if (_configuration->provider.scenario != CPUS_CREDUI)
+				SetStatus(UiText(UiTextId::PreparingWindowsSignIn), query);
 			return S_OK;
 		}
-		_challenge = std::move(challenge);
-		_devices = FIDODevice::GetDevices(false, [query] {
-			return !query || query->QueryContinue() == S_OK;
-		}, _challenge->request.deadlineMs);
+		const auto pending = std::make_shared<localfido::AuthenticationChallenge>(std::move(challenge));
+		_challenge = pending;
+		if (cancelled() || pending != _challenge) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+		if (_configuration->provider.scenario == CPUS_CREDUI ||
+			(_configuration->isRemoteSession && !_configuration->useHostUsb))
+		{
+			HWND owner = nullptr;
+			const HRESULT windowStatus = _events ? _events->OnCreatingWindow(&owner) : S_OK;
+			SetStatus(UiText(UiTextId::WindowsKeyPrompt), query);
+			if (pending != _challenge) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+			FIDOSignResponse assertion;
+			const HRESULT result = FAILED(windowStatus) ? windowStatus : localfido::WindowsAssertion(owner, *pending,
+				assertion, query ? std::function<bool()>(keepGoing) : std::function<bool()>{});
+			if (pending != _challenge || cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+			if (expired()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+			if (FAILED(result))
+			{
+				FullReset();
+				auto message = _configuration->isRemoteSession ? UiTextId::RemoteKeyUnavailable : UiTextId::WindowsKeyUnavailable;
+				if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) message = UiTextId::KeyVerificationCancelled;
+				else if (result == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) message = UiTextId::KeyVerificationExpired;
+				else if (!_configuration->isRemoteSession && (result == E_NOTIMPL || result == HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)))
+					message = UiTextId::WindowsPromptUnavailable;
+				SetStatus(UiText(message), query);
+				return result;
+			}
+			return VerifyAssertion(assertion, query);
+		}
+		auto devices = FIDODevice::GetDevices(keepGoing, _challenge->request.deadlineMs);
 		if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		if (expired()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-		if (_devices.empty())
+		if (devices.empty())
 		{
 			ResetMfa();
 			SetStatus(UiText(UiTextId::NoSecurityKeyDetected), query);
 			return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_AVAILABLE);
 		}
-		if (_devices.size() > 1)
+		size_t selected = 0;
+		if (devices.size() > 1)
 		{
 			SetStatus(UiText(UiTextId::TouchKey), query);
-			size_t selected = 0;
-			const int selectionStatus = FIDODevice::SelectByTouch(_devices, selected, [query]()
-			{
-				return !query || query->QueryContinue() == S_OK;
-			}, _challenge->request.deadlineMs);
+			const int selectionStatus = FIDODevice::SelectByTouch(devices, selected, keepGoing, _challenge->request.deadlineMs);
 			if (selectionStatus == FIDO_ERR_KEEPALIVE_CANCEL)
 			{
 				FullReset();
@@ -390,24 +390,17 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 				SetStatus(UiText(UiTextId::KeyVerificationFailed), query);
 				return E_ACCESSDENIED;
 			}
-			_selectedDevice = selected;
 		}
-		else
-		{
-			_selectedDevice = 0;
-		}
-		if (_devices[*_selectedDevice].HasPin())
+		_selectedDevice = std::move(devices[selected]);
+		if (_selectedDevice->HasPin())
 		{
 			SetMode(Mode::FIDO);
 			SetStatus(UiText(UiTextId::EnterPinAndTouch), query);
-			// A successful Connect lets LogonUI keep the newly displayed PIN fields.
-			// GetSerialization will intentionally return NO_CREDENTIAL_NOT_FINISHED
-			// until the security-key ceremony completes.
 			return S_OK;
 		}
 	}
 
-	if (!_selectedDevice || *_selectedDevice >= _devices.size())
+	if (!_selectedDevice)
 	{
 		ResetMfa();
 		SetMode(Mode::USERNAME_PASSWORD);
@@ -416,13 +409,11 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 	}
 	SetStatus(UiText(UiTextId::TouchKey), query);
 	std::string pin = Convert::ToString(_configuration->credential.fidoPin);
+	SecretGuard guard(pin);
 	ClearPin();
 	FIDOSignResponse assertion;
-	const int fidoStatus = _devices[*_selectedDevice].Sign(_challenge->request, _challenge->origin, pin, assertion, [query]()
-	{
-		return !query || query->QueryContinue() == S_OK;
-	});
-	if (!pin.empty()) SecureZeroMemory(pin.data(), pin.size());
+	const int fidoStatus = _selectedDevice->Sign(_challenge->request, _challenge->origin, pin, assertion, keepGoing);
+	ClearSecret(pin);
 	if (fidoStatus == FIDO_ERR_KEEPALIVE_CANCEL)
 	{
 		FullReset();
@@ -437,72 +428,60 @@ HRESULT CCredential::Connect(IQueryContinueWithStatus* query)
 		SetStatus(UiText(UiTextId::KeyVerificationFailed), query);
 		return E_ACCESSDENIED;
 	}
+	return VerifyAssertion(assertion, query);
+}
+
+HRESULT CCredential::VerifyAssertion(const FIDOSignResponse& assertion, IQueryContinueWithStatus* query)
+{
+	if (!_challenge || _retired) return E_UNEXPECTED;
 	std::wstring brokerError;
 	if (!_broker.FinishAuthentication(_challenge->sessionId, assertion, brokerError))
 	{
-		ResetMfa();
-		SetMode(Mode::USERNAME_PASSWORD);
+		FullReset();
 		SetStatus(UiText(UiTextId::KeyVerificationIncomplete), query);
 		return E_ACCESSDENIED;
 	}
-	if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-	_mfaComplete = true;
 	_challenge.reset();
+	_selectedDevice.reset();
+	if (query && query->QueryContinue() != S_OK)
+	{
+		FullReset();
+		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+	}
+	_keyVerified = true;
+	_authorizedUntil = GetTickCount64() + 15000;
 	SetStatus(UiText(UiTextId::KeyVerified), query);
 	return S_OK;
 }
 
-HRESULT CCredential::PackLogon(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* response,
-	CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* serialization)
+HRESULT CCredential::PackLogon(CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION& serialization)
 {
-	PWSTR protectedPassword = nullptr;
-	HRESULT status = ProtectIfNecessaryAndCopyPassword(_configuration->credential.password.c_str(),
-		_configuration->provider.scenario, &protectedPassword);
+	const auto& provider = _configuration->provider;
+	auto& fields = _configuration->credential;
+	std::wstring username, computer, sid;
+	if (_sid.empty() || !localfido::ResolveLocalAccount(fields.username, username, computer, sid) || sid != _sid ||
+		!localfido::PermittedCredUiUser(provider.flags, username, sid)) return E_ACCESSDENIED;
+	if (!_keyVerified && !RegistryReader::AllowsPasswordOnly(sid)) return E_ACCESSDENIED;
+	ULONG package = 0;
+	HRESULT status = localfido::NegotiatePackage(package);
 	if (FAILED(status)) return status;
-	KERB_INTERACTIVE_UNLOCK_LOGON logon{};
-	status = KerbInteractiveUnlockLogonInit(
-		const_cast<PWSTR>(_configuration->credential.domain.c_str()),
-		const_cast<PWSTR>(_configuration->credential.username.c_str()), protectedPassword,
-		_configuration->provider.scenario, &logon);
-	if (SUCCEEDED(status)) status = KerbInteractiveUnlockLogonPack(logon, &serialization->rgbSerialization, &serialization->cbSerialization);
-	if (protectedPassword)
+	if (_configuration->mode == Mode::CHANGE_PASSWORD)
+		status = localfido::PackChange(computer, username, fields.password, fields.newPassword1, serialization);
+	else if (provider.scenario == CPUS_CREDUI)
+		status = PackCredUi(computer + L"\\" + username, fields.password, provider.flags, serialization);
+	else
 	{
+		PWSTR protectedPassword = nullptr;
+		status = ProtectIfNecessaryAndCopyPassword(fields.password.c_str(), &protectedPassword);
+		if (FAILED(status)) return status;
+		status = localfido::PackInteractive(computer, username, protectedPassword,
+			provider.scenario == CPUS_UNLOCK_WORKSTATION, serialization);
 		SecureZeroMemory(protectedPassword, (wcslen(protectedPassword) + 1) * sizeof(wchar_t));
 		CoTaskMemFree(protectedPassword);
 	}
 	if (FAILED(status)) return status;
-	status = RetrieveNegotiateAuthPackage(&serialization->ulAuthenticationPackage);
-	if (FAILED(status))
-	{
-		ClearPackedSerialization(serialization);
-		return status;
-	}
-	serialization->clsidCredentialProvider = CLSID_CSample;
-	*response = CPGSR_RETURN_CREDENTIAL_FINISHED;
-	return S_OK;
-}
-
-HRESULT CCredential::PackPasswordChange(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* response,
-	CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* serialization)
-{
-	if (!_passwordChangeAuthorized || _configuration->credential.newPassword1.empty() ||
-		_configuration->credential.newPassword1 != _configuration->credential.newPassword2) return E_INVALIDARG;
-	KERB_CHANGEPASSWORD_REQUEST request{};
-	request.MessageType = KerbChangePasswordMessage;
-	request.Impersonating = FALSE;
-	HRESULT status = UnicodeStringInitWithString(const_cast<PWSTR>(_configuration->credential.domain.c_str()), &request.DomainName);
-	if (SUCCEEDED(status)) status = UnicodeStringInitWithString(const_cast<PWSTR>(_configuration->credential.username.c_str()), &request.AccountName);
-	if (SUCCEEDED(status)) status = UnicodeStringInitWithString(const_cast<PWSTR>(_configuration->credential.password.c_str()), &request.OldPassword);
-	if (SUCCEEDED(status)) status = UnicodeStringInitWithString(const_cast<PWSTR>(_configuration->credential.newPassword1.c_str()), &request.NewPassword);
-	if (SUCCEEDED(status)) status = KerbChangePasswordPack(request, &serialization->rgbSerialization, &serialization->cbSerialization);
-	if (SUCCEEDED(status)) status = RetrieveNegotiateAuthPackage(&serialization->ulAuthenticationPackage);
-	if (FAILED(status))
-	{
-		ClearPackedSerialization(serialization);
-		return status;
-	}
-	serialization->clsidCredentialProvider = CLSID_CSample;
-	*response = CPGSR_RETURN_CREDENTIAL_FINISHED;
+	serialization.ulAuthenticationPackage = package;
+	serialization.clsidCredentialProvider = CLSID_CSample;
 	return S_OK;
 }
 
@@ -516,26 +495,53 @@ HRESULT CCredential::GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESP
 	*statusIcon = CPSI_NONE;
 	ZeroMemory(serialization, sizeof(*serialization));
 	if (_retired) return E_UNEXPECTED;
-	if (_configuration->mode == Mode::CHANGE_PASSWORD)
+	if (_submitted) return S_OK;
+	const bool change = _configuration->mode == Mode::CHANGE_PASSWORD;
+	const bool credUi = _configuration->provider.scenario == CPUS_CREDUI;
+	if (change)
 	{
-		const HRESULT status = PackPasswordChange(response, serialization);
-		if (FAILED(status))
+		const auto& fields = _configuration->credential;
+		if (credUi || !_passwordChangeAuthorized || fields.newPassword1.empty() || fields.newPassword1 != fields.newPassword2)
 		{
 			const PCWSTR message = UiText(UiTextId::PasswordUpdateFailed);
 			SetStatus(message, nullptr);
 			SHStrDupW(message, statusText);
 			*statusIcon = CPSI_ERROR;
+			return S_OK;
 		}
-		return S_OK;
+		_passwordChangeAuthorized = false;
 	}
-	if (!_mfaComplete)
+	else
 	{
-		// The first password submission only changes the visible fields to the
-		// PIN/key ceremony. Do not surface it as an error or require a second
-		// confirmation click.
-		return S_OK;
+		if (credUi && !_authorizedUntil && FAILED(Connect(nullptr)))
+		{
+			if (*_status)
+			{
+				SHStrDupW(_status, statusText);
+				*statusIcon = CPSI_ERROR;
+			}
+			return S_OK;
+		}
+		if (!_authorizedUntil) return S_OK;
+		if (GetTickCount64() >= std::exchange(_authorizedUntil, 0))
+		{
+			FullReset();
+			SetStatus(UiText(UiTextId::KeyVerificationExpired), nullptr);
+			return S_OK;
+		}
 	}
-	return PackLogon(response, serialization);
+	HRESULT status = E_FAIL;
+	try { status = PackLogon(*serialization); }
+	catch (const std::bad_alloc&) { status = E_OUTOFMEMORY; }
+	if (FAILED(status))
+	{
+		FullReset();
+		return status;
+	}
+	if (credUi || change) FullReset();
+	_submitted = true;
+	*response = CPGSR_RETURN_CREDENTIAL_FINISHED;
+	return S_OK;
 }
 
 HRESULT CCredential::ReportResult(NTSTATUS status, NTSTATUS substatus, PWSTR* statusText,
@@ -544,22 +550,13 @@ HRESULT CCredential::ReportResult(NTSTATUS status, NTSTATUS substatus, PWSTR* st
 	if (!statusText || !statusIcon) return E_INVALIDARG;
 	*statusText = nullptr;
 	*statusIcon = CPSI_NONE;
-	ClearPin();
-	if (status == STATUS_SUCCESS)
+	if (_submitted && !_sid.empty() && _configuration->provider.scenario != CPUS_CREDUI &&
+		(status == STATUS_PASSWORD_MUST_CHANGE || status == STATUS_PASSWORD_EXPIRED ||
+		substatus == STATUS_PASSWORD_MUST_CHANGE || substatus == STATUS_PASSWORD_EXPIRED))
 	{
-		ResetMfa();
-		_passwordChangeAuthorized = false;
-		_configuration->ClearSecrets();
-		ReplaceFieldString(_strings[FID_PASSWORD], L"");
-		ReplaceFieldString(_strings[FID_NEW_PASS_1], L"");
-		ReplaceFieldString(_strings[FID_NEW_PASS_2], L"");
-		return S_OK;
-	}
-	if (status == STATUS_PASSWORD_MUST_CHANGE || status == STATUS_PASSWORD_EXPIRED ||
-		substatus == STATUS_PASSWORD_MUST_CHANGE || substatus == STATUS_PASSWORD_EXPIRED)
-	{
-		_passwordChangeAuthorized = _mfaComplete;
-		_mfaComplete = false;
+		_submitted = false;
+		_passwordChangeAuthorized = true;
+		ClearPin();
 		SetMode(Mode::CHANGE_PASSWORD);
 		const PCWSTR message = UiText(UiTextId::PasswordMustChange);
 		SetStatus(message, nullptr);
@@ -567,12 +564,8 @@ HRESULT CCredential::ReportResult(NTSTATUS status, NTSTATUS substatus, PWSTR* st
 		*statusIcon = CPSI_WARNING;
 		return S_OK;
 	}
-	ResetMfa();
-	SetMode(Mode::USERNAME_PASSWORD);
-	_configuration->ClearSecrets();
-	ReplaceFieldString(_strings[FID_PASSWORD], L"");
-	ReplaceFieldString(_strings[FID_NEW_PASS_1], L"");
-	ReplaceFieldString(_strings[FID_NEW_PASS_2], L"");
+	FullReset();
+	if (status == STATUS_SUCCESS) return S_OK;
 	const bool wrongPassword = status == STATUS_WRONG_PASSWORD || substatus == STATUS_WRONG_PASSWORD;
 	const PCWSTR message = UiText(wrongPassword ? UiTextId::PasswordVerificationFailed : UiTextId::SignInFailed);
 	SetStatus(message, nullptr);
@@ -584,15 +577,11 @@ HRESULT CCredential::ReportResult(NTSTATUS status, NTSTATUS substatus, PWSTR* st
 HRESULT CCredential::FullReset()
 {
 	ResetMfa();
-	_passwordChangeAuthorized = false;
 	_configuration->ClearSecrets();
 	for (const auto field : { FID_PASSWORD, FID_NEW_PASS_1, FID_NEW_PASS_2 })
 	{
-		if (_strings[field]) SecureZeroMemory(_strings[field], (wcslen(_strings[field]) + 1) * sizeof(wchar_t));
 		if (_events) _events->SetFieldString(EventCredential(), field, L"");
 	}
-	_sid.clear();
 	SetMode(Mode::USERNAME_PASSWORD);
-	SetStatus(L"", nullptr);
 	return S_OK;
 }

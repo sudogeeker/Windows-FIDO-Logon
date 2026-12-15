@@ -3,6 +3,8 @@
 #define WIN32_NO_STATUS
 #include "core/CCredential.h"
 #include "Localization.h"
+#include "i18n/en-US.h"
+#include "i18n/zh-CN.h"
 
 #include <wincred.h>
 #include <iostream>
@@ -21,14 +23,31 @@ namespace
 		if (!condition) throw std::runtime_error(message);
 	}
 
+	void TestKeyPrompts()
+	{
+		constexpr auto prompt = static_cast<size_t>(UiTextId::WindowsKeyPrompt);
+		Require(!wcscmp(i18n::kEnUs[prompt], L"Follow the Windows prompt to verify your security key.") &&
+			!wcscmp(i18n::kZhCn[prompt], L"请按照 Windows 提示验证安全密钥。"), "incorrect Windows key prompt");
+		for (const auto table : { i18n::kEnUs, i18n::kZhCn })
+		{
+			for (size_t index = 0; index < static_cast<size_t>(UiTextId::Count); ++index)
+			{
+				const std::wstring text = table[index];
+				Require(text.empty() == (index == static_cast<size_t>(UiTextId::SelectUserAndPassword)), "missing UI text");
+				Require(text.find(L"WebAuthn") == std::wstring::npos && text.find(L"安全中心") == std::wstring::npos &&
+					text.find(L"Windows Security") == std::wstring::npos, "technical or misleading key instructions");
+			}
+		}
+	}
+
 	void TestPasswordProtection()
 	{
 		constexpr wchar_t password[] = L"Local test fixture";
 		PWSTR protectedPassword = nullptr;
-		Require(SUCCEEDED(ProtectIfNecessaryAndCopyPassword(password, CPUS_LOGON, &protectedPassword)),
+		Require(SUCCEEDED(ProtectIfNecessaryAndCopyPassword(password, &protectedPassword)),
 			"could not protect password");
 		PWSTR secondCopy = nullptr;
-		const HRESULT status = ProtectIfNecessaryAndCopyPassword(protectedPassword, CPUS_UNLOCK_WORKSTATION, &secondCopy);
+		const HRESULT status = ProtectIfNecessaryAndCopyPassword(protectedPassword, &secondCopy);
 		const bool same = SUCCEEDED(status) && wcscmp(protectedPassword, secondCopy) == 0;
 		wchar_t recovered[64]{};
 		DWORD characters = ARRAYSIZE(recovered);
@@ -134,8 +153,7 @@ namespace
 		auto configuration = std::make_shared<Configuration>();
 		CredentialEvents events;
 		CCredential credential(configuration);
-		Require(SUCCEEDED(credential.Initialize(s_rgScenarioCredProvFieldDescriptors,
-			s_rgScenarioUsernamePassword, nullptr, nullptr, nullptr)), "credential initialization failed");
+		Require(SUCCEEDED(credential.Initialize()), "credential initialization failed");
 		Require(SUCCEEDED(credential.Advise(&events)), "credential advise failed");
 		CheckInitialTile(credential, events);
 		HBITMAP firstBitmap = nullptr, secondBitmap = nullptr;
@@ -179,8 +197,8 @@ namespace
 			{ STATUS_LOGON_FAILURE, STATUS_NO_SUCH_USER, UiTextId::SignInFailed, CPSI_ERROR },
 			{ STATUS_ACCOUNT_LOCKED_OUT, STATUS_SUCCESS, UiTextId::SignInFailed, CPSI_ERROR },
 			{ STATUS_ACCOUNT_DISABLED, STATUS_SUCCESS, UiTextId::SignInFailed, CPSI_ERROR },
-			{ STATUS_PASSWORD_EXPIRED, STATUS_SUCCESS, UiTextId::PasswordMustChange, CPSI_WARNING },
-			{ STATUS_LOGON_FAILURE, STATUS_PASSWORD_MUST_CHANGE, UiTextId::PasswordMustChange, CPSI_WARNING },
+			{ STATUS_PASSWORD_EXPIRED, STATUS_SUCCESS, UiTextId::SignInFailed, CPSI_ERROR },
+			{ STATUS_LOGON_FAILURE, STATUS_PASSWORD_MUST_CHANGE, UiTextId::SignInFailed, CPSI_ERROR },
 		};
 		for (const auto& test : cases)
 		{
@@ -226,15 +244,21 @@ namespace
 	}
 }
 
-int main()
+void TestSignInScenarios(bool native);
+
+int main(int argc, char** argv)
 {
 	g_hinst = GetModuleHandleW(nullptr);
 	try
 	{
-		TestPasswordProtection();
+		const bool native = argc == 1;
+		Require(native || (argc == 2 && std::string(argv[1]) == "--callbacks"), "unknown test selection");
+		TestKeyPrompts();
 		TestCredentialCallbacks();
 		TestProviderEnumeration();
-		std::cout << "Credential UI tests passed.\n";
+		TestSignInScenarios(native);
+		if (native) TestPasswordProtection();
+		std::cout << (native ? "Credential UI tests passed.\n" : "Credential callbacks passed; native packing not selected.\n");
 		return 0;
 	}
 	catch (const std::exception& error)

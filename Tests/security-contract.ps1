@@ -15,8 +15,14 @@ $compiled = @(
 $projectText = ($compiled | ForEach-Object { Get-Content -LiteralPath $_ -Raw }) -join "`n"
 $sharedProps = Get-Content -LiteralPath (Join-Path $root 'WindowsFidoLogon.props') -Raw
 foreach ($project in $compiled) {
-    if ((Get-Content -LiteralPath $project -Raw) -notmatch [regex]::Escape('$(SolutionDir)WindowsFidoLogon.props')) {
+    [xml]$projectXml = Get-Content -LiteralPath $project -Raw
+    if ($projectXml.Project.Import.Project -notcontains '$(SolutionDir)WindowsFidoLogon.props') {
         throw "C++ project does not import the shared dependency paths: $project"
+    }
+    foreach ($item in $projectXml.SelectNodes("//*[local-name()='ItemGroup']/*[@Include]")) {
+        if ($item.LocalName -notin 'ClCompile','ClInclude','ResourceCompile','ProjectReference') { continue }
+        $path = Join-Path (Split-Path -Parent $project) $item.Include
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $($item.LocalName) in ${project}: $path" }
     }
 }
 foreach ($required in @('vcpkg_installed\$(VcpkgTriplet)', 'AdditionalIncludeDirectories', 'AdditionalLibraryDirectories', 'NOMINMAX')) {
@@ -71,75 +77,14 @@ foreach ($required in @('VCPKG_ROOT_DIR', 'no-sock', 'Pinned upstream OpenSSL po
     if ($opensslOverlayPort -notmatch [regex]::Escape($required)) { throw "OpenSSL local-only overlay contract missing: $required" }
 }
 
-$broker = Get-Content -LiteralPath (Join-Path $root 'BrokerService\BrokerService.cpp') -Raw
-$registrationStart = $broker.IndexOf('if (operation == "begin_registration")')
-$registrationEnd = $broker.IndexOf('if (operation == "begin_remove")', $registrationStart)
-$registrationFlow = $broker.Substring($registrationStart, $registrationEnd - $registrationStart)
-foreach ($required in @('IsSameSid(caller.sid, sid)', 'ValidateLocalPassword', 'if (!passwordOk)', 'SessionKind::Registration', 'VerifyRegistration', 'kMaximumCredentialsPerAccount', '_store.Save(vault,')) {
-    if (-not $registrationFlow.Contains($required)) { throw "Password-authorized registration contract missing: $required" }
-}
-foreach ($forbidden in @('RegistrationAuthorization', 'RegistrationProof', 'VerifyAssertion', 'CreateAuthChallenge', 'authorize_registration', 'finish_registration')) {
-    if ($registrationFlow.Contains($forbidden)) { throw "Registration must not require an extra key assertion: $forbidden" }
-}
-foreach ($required in @('kSessionLifetime', 'kMaximumSessions', 'kMaximumSessionsPerCaller', 'kPipeIoTimeoutMs', 'TakeSession', 'ImpersonateNamedPipeClient', 'FILE_FLAG_FIRST_PIPE_INSTANCE', 'FILE_FLAG_OVERLAPPED', 'PIPE_REJECT_REMOTE_CLIENTS', 'SecureZeroMemory', 'begin_registration', 'commit_registration', 'begin_remove', 'remove_with_password', 'finish_remove', 'policy state is inconsistent', 'policy changes are limited to the current user')) {
-    if ($broker -notmatch $required) { throw "Broker security contract missing: $required" }
-}
 if ($runtimeText -match 'WinVerifyTrust|WTHelper|(?i)wintrust\.lib') {
     throw 'Runtime Credential Provider Filter inspection must not perform Authenticode validation.'
 }
 
-$credentialUi = (Get-Content -LiteralPath (Join-Path $root 'CredentialProvider\core\CCredential.cpp') -Raw) +
-    (Get-Content -LiteralPath (Join-Path $root 'CredentialProvider\scenario.h') -Raw) +
-    (Get-Content -LiteralPath (Join-Path $root 'CredentialProvider\Localization.cpp') -Raw)
-foreach ($forbidden in @('FID_DEVICE_SELECT', 'UiSecurityKeyDisplayName', 'GetManufacturer()', 'GetProduct()')) {
-    if ($credentialUi -match [regex]::Escape($forbidden)) { throw "LogonUI must not expose device identity: $forbidden" }
-}
-$fidoDevice = Get-Content -LiteralPath (Join-Path $root 'CppClient\CppClient\FIDODevice.cpp') -Raw
-foreach ($required in @('FIDODevice::SelectByTouch', 'fido_dev_get_touch_begin', 'fido_dev_get_touch_status', 'fido_dev_cancel')) {
-    if ($fidoDevice -notmatch [regex]::Escape($required)) { throw "Touch-selection contract missing: $required" }
-}
-$credential = Get-Content -LiteralPath (Join-Path $root 'CredentialProvider\core\CCredential.cpp') -Raw
-if ($credential -notmatch '(?s)SelectByTouch.*?_selectedDevice\s*=\s*selected.*?\.HasPin\(\).*?\.Sign\(') {
-    throw 'LogonUI must select by touch before exposing PIN or signing with a device.'
-}
-if ($broker -notmatch 'localfido::IsWindowsGenericFilter') { throw 'Broker must use shared built-in Filter recognition.' }
-
-$filter = (Get-Content -LiteralPath (Join-Path $root 'CredentialProviderFilter\CCredentialProviderFilter.cpp') -Raw) +
-    (Get-Content -LiteralPath (Join-Path $root 'CredentialProviderFilter\FilterPolicy.h') -Raw)
-foreach ($required in @('allowed[index] = FALSE', 'RegistryReader::FilterEnabled', 'readPolicy().value_or(true)', 'isOurProvider != useFidoProvider')) {
-    if ($filter -notmatch [regex]::Escape($required)) { throw "Credential Provider enablement filter contract missing: $required" }
-}
-if ($filter -match 'allowed\[index\]\s*=\s*IsEqualGUID') { throw 'Credential Provider Filter must not overwrite shared allow decisions' }
-
-$client = Get-Content -LiteralPath (Join-Path $root 'CppClient\CppClient\BrokerClient.cpp') -Raw
-foreach ($required in @('GetNamedPipeServerProcessId', 'WinLocalSystemSid', 'IsRunningSystemBroker', 'SECURITY_IDENTIFICATION', 'QueryServiceStatusEx')) {
-    if ($client -notmatch $required) { throw "Broker client trust contract missing: $required" }
-}
-if ($client -notmatch '(?s)SetEnforcement.*?"password".*?ClearJsonSecret\(request, "password"\)') {
-    throw 'MFA policy requests must carry and clear the Windows password.'
-}
-if ($broker -notmatch '(?s)operation == "set_enforcement".*?ExtractPassword\(request\).*?ValidateLocalPassword') {
-    throw 'Broker MFA policy changes must validate the current Windows password.'
-}
-$accounts = Get-Content -LiteralPath (Join-Path $root 'CppClient\CppClient\LocalAccount.cpp') -Raw
-foreach ($required in @('SpecialAccounts\\UserList', 'UF_ACCOUNTDISABLE', 'UF_NORMAL_ACCOUNT')) {
-    if ($accounts -notmatch [regex]::Escape($required)) { throw "Local account visibility contract missing: $required" }
-}
 $security = Get-Content -LiteralPath (Join-Path $root 'CppClient\CppClient\BrokerSecurity.cpp') -Raw
-foreach ($required in @('O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FR;;;BA)', 'OWNER_SECURITY_INFORMATION', 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;BA)',
-        'LogonUserW', 'LOGON32_LOGON_NETWORK', 'GetTokenInformation(token, TokenUser', 'EqualSid(expected')) {
+foreach ($required in @('O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FR;;;BA)', 'OWNER_SECURITY_INFORMATION', 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;BA)')) {
     if ($security -notmatch [regex]::Escape($required)) { throw "Broker OS security contract missing: $required" }
 }
-$manager = Get-Content -LiteralPath (Join-Path $root 'Manager\main.cpp') -Raw
-foreach ($required in @('BeginDeferWindowPos', 'SWP_NOCOPYBITS', 'RDW_ALLCHILDREN', 'RDW_UPDATENOW')) {
-    if ($manager -notmatch [regex]::Escape($required)) { throw "Manager resize-paint contract missing: $required" }
-}
-
-$verifier = Get-Content -LiteralPath (Join-Path $root 'CppClient\CppClient\FidoVerifier.cpp') -Raw
-foreach ($required in @('fido_assert_set_count(assertionHandle, 1)', 'fido_assert_set_authdata_raw')) {
-    if ($verifier -notmatch [regex]::Escape($required)) { throw "libfido2 1.17 assertion API contract missing: $required" }
-}
-if ($verifier -match '\bfido_assert_set_id\s*\(') { throw 'Non-public libfido2 API fido_assert_set_id must not be used' }
 
 $workflow = Get-Content -LiteralPath (Join-Path $root '.github\workflows\build-release.yml') -Raw
 $actionUses = [regex]::Matches($workflow, '(?m)^\s*uses:\s*[^@\s]+@([^\s#]+)')
@@ -184,18 +129,25 @@ foreach ($entry in @{ ProviderRegistryGUID = $providerGuid; ProviderFilterRegist
     if (-not $definition.Success -or [guid]$definition.Groups[1].Value -ne $entry.Value -or
         -not $installer.Contains('$(var.' + $entry.Key + ')')) { throw "Installer CLSID mismatch for $($entry.Key)" }
 }
-foreach ($component in @($manager, $broker)) {
-    if ($component -notmatch [regex]::Escape($filterGuid.ToString('B'))) { throw 'Filter conflict detection uses the wrong CLSID.' }
-}
+$filters = Get-Content -LiteralPath (Join-Path $root 'CppClient\CppClient\CredentialProviderFilters.h') -Raw
+if ($filters -notmatch [regex]::Escape($filterGuid.ToString('B'))) { throw 'Filter conflict detection uses the wrong CLSID.' }
 $managerManifest = Get-Content -LiteralPath (Join-Path $root 'Manager\app.manifest') -Raw
-if ($managerManifest -notmatch 'requestedExecutionLevel level="asInvoker"' -or
-    $manager -notmatch 'ShellExecuteExW' -or $manager -notmatch 'DescribeApproval') { throw 'Manager must preserve the original account across elevation.' }
-foreach ($required in @('SessionKind::Approval', 'if (!caller.isElevatedAdmin)', 'pending->second.desktopSession != caller.desktopSession',
-    'session.selectedCredential != assertion.assertions.front().credentialid', 'session.expiresAtMs', 'if (ready) ready()')) {
-    if (-not $broker.Contains($required)) { throw "Broker session contract missing: $required" }
+if ($managerManifest -notmatch 'requestedExecutionLevel level="asInvoker"') { throw 'Manager must start as the original account.' }
+
+[xml]$template = Get-Content -LiteralPath (Join-Path $root 'RegistryHelpers\WindowsFidoLogon.admx') -Raw
+[xml]$labels = Get-Content -LiteralPath (Join-Path $root 'RegistryHelpers\en-US\WindowsFidoLogon.adml') -Raw
+$definitions = @($template.policyDefinitions.policies.policy)
+$expected = 'ProtectRdp', 'ProtectCredUI', 'UseHostUsbForRdp', 'RequireBackupKey', 'RequireKeyForManagement'
+if (Compare-Object $expected $definitions.valueName) { throw 'Unexpected machine policy names.' }
+foreach ($setting in $definitions) {
+    if ($setting.class -ne 'Machine' -or $setting.key -ne 'SOFTWARE\Policies\WindowsFidoLogon' -or
+        $setting.enabledValue.decimal.value -ne '1' -or $setting.disabledValue.decimal.value -ne '0') {
+        throw "Invalid registry mapping for $($setting.name)."
+    }
 }
-if ($broker -notmatch '(?s)RefreshLocalAccounts\(&startupError\).*?CreateNamedPipeW\(.*?if \(pipe == INVALID_HANDLE_VALUE\).*?if \(ready\) ready\(\)') {
-    throw 'Broker must not signal readiness before the vault and pipe are ready.'
+$strings = $labels.policyDefinitionResources.resources.stringTable.string.id
+foreach ($reference in [regex]::Matches($template.OuterXml, '\$\(string\.([^)]+)\)')) {
+    if ($strings -cnotcontains $reference.Groups[1].Value) { throw "Missing ADML resource: $reference" }
 }
 
 Write-Host 'Security contract checks passed.' -ForegroundColor Green

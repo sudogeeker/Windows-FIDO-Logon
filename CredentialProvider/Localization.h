@@ -43,6 +43,12 @@ enum class UiTextId
 	SignInFailed,
 	EnterPasswordPrompt,
 	ProviderLabel,
+	WindowsKeyPrompt,
+	WindowsKeyUnavailable,
+	RemoteKeyUnavailable,
+	KeyVerificationCancelled,
+	AccountNotAllowed,
+	WindowsPromptUnavailable,
 	Count,
 };
 

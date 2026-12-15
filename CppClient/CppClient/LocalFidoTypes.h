@@ -76,7 +76,6 @@ namespace localfido
 	{
 		bool enforced = false;
 		std::string sessionId;
-		std::string rpId;
 		std::string origin;
 		FIDOSignRequest request;
 	};
@@ -97,10 +96,6 @@ namespace localfido
 		std::string credentialId;
 		std::string cosePublicKey;
 		std::string aaguid;
-		std::string clientDataJson;
-		std::string authenticatorData;
-		std::string attestationStatement;
-		std::string attestationFormat;
 		int algorithm = kEs256Algorithm;
 		uint32_t signCount = 0;
 	};

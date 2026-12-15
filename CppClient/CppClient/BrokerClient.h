@@ -2,6 +2,7 @@
 
 #include "LocalFidoTypes.h"
 
+#include <functional>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <vector>
@@ -12,6 +13,8 @@ namespace localfido
 	{
 		bool found = false;
 		bool enforced = false;
+		bool requireBackupKey = false;
+		size_t MinimumKeys() const noexcept { return requireBackupKey ? 2 : 1; }
 		std::wstring username;
 		std::vector<CredentialRecord> credentials;
 	};
@@ -27,12 +30,13 @@ namespace localfido
 	class BrokerClient
 	{
 	public:
+		std::function<bool(const AuthenticationChallenge&, FIDOSignResponse&, std::wstring&)> verifyManagement;
 		bool GetStatus(const std::wstring& sid, AccountStatus& status, std::wstring& error);
 		bool BeginAuthentication(const std::wstring& sid, AuthenticationChallenge& challenge, std::wstring& error);
 		bool BeginTest(const std::wstring& sid, AuthenticationChallenge& challenge, std::wstring& error,
-			const std::string& credentialId = {});
+			const std::string& credentialId);
 		bool FinishAuthentication(const std::string& sessionId, const FIDOSignResponse& response, std::wstring& error);
-		void CancelSession(const std::string& sessionId);
+		void CancelSession(const std::string& sessionId) noexcept;
 		bool PrepareApproval(ManagementApproval& approval, const std::wstring& password, std::wstring& error);
 		bool DescribeApproval(const std::string& id, ManagementApproval& approval, std::wstring& error);
 		bool Approve(const ManagementApproval& approval, std::wstring& error,
@@ -52,14 +56,6 @@ namespace localfido
 			const std::string& clientDataJson,
 			std::wstring& error);
 
-		bool BeginRemoval(
-			const std::wstring& sid,
-			const std::wstring& username,
-			const std::wstring& password,
-			const std::string& credentialId,
-			AuthenticationChallenge& authorization,
-			std::wstring& error);
-		bool FinishRemoval(const std::string& sessionId, const FIDOSignResponse& authorization, std::wstring& error);
 		bool RemoveCredentialWithPassword(
 			const std::wstring& sid,
 			const std::wstring& username,
@@ -75,6 +71,7 @@ namespace localfido
 			bool allowFilterConflict = false);
 
 	private:
-		bool Call(const nlohmann::json& request, nlohmann::json& response, std::wstring& error);
+		bool Call(nlohmann::json request, nlohmann::json& response, std::wstring& error, DWORD timeout = 15000);
+		bool Manage(nlohmann::json request, const std::wstring& password, nlohmann::json& response, std::wstring& error);
 	};
 }

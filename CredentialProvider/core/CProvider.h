@@ -29,7 +29,7 @@ public:
 
 	IFACEMETHODIMP SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD flags) override;
 	IFACEMETHODIMP SetUserArray(ICredentialProviderUserArray* users) override;
-	IFACEMETHODIMP SetSerialization(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION*) override { return E_NOTIMPL; }
+	IFACEMETHODIMP SetSerialization(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* input) override;
 	IFACEMETHODIMP Advise(ICredentialProviderEvents* events, UINT_PTR context) override;
 	IFACEMETHODIMP UnAdvise() override;
 	IFACEMETHODIMP GetFieldDescriptorCount(DWORD* count) override;
@@ -50,5 +50,7 @@ private:
 	std::shared_ptr<Configuration> _configuration;
 	Microsoft::WRL::ComPtr<ICredentialProviderUserArray> _users;
 	std::vector<Microsoft::WRL::ComPtr<CCredential>> _credentials;
+	std::wstring _hintSid;
+	bool _inputReady = false;
 	bool _credentialsReady = false;
 };

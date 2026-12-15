@@ -22,67 +22,34 @@
 
 #pragma once
 
-#include <helpers.h>
 #include "Dll.h"
-#include "resource.h"
 
 class CCredentialProviderFilter : public ICredentialProviderFilter
 {
-	public:
-	//This section contains some COM boilerplate code 
-
-	// IUnknown 
-	STDMETHOD_(ULONG, AddRef)()
+public:
+	IFACEMETHODIMP_(ULONG) AddRef() noexcept override { return InterlockedIncrement(&_cRef); }
+	IFACEMETHODIMP_(ULONG) Release() noexcept override
 	{
-	return InterlockedIncrement(&_cRef);
+		const LONG remaining = InterlockedDecrement(&_cRef);
+		if (!remaining) delete this;
+		return remaining;
 	}
 
-	STDMETHOD_(ULONG, Release)()
+	IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override
 	{
-	LONG cRef = InterlockedDecrement(&_cRef);
-	if (!cRef)
-	{
-	delete this;
-	}
-	return cRef;
+		static const QITAB interfaces[] = { QITABENT(CCredentialProviderFilter, ICredentialProviderFilter), { 0 } };
+		return QISearch(this, interfaces, riid, ppv);
 	}
 
-	STDMETHOD (QueryInterface)(REFIID riid, void** ppv)
-	{
-	if (!ppv) return E_INVALIDARG;
-	HRESULT hr;
-	if (IID_IUnknown == riid || IID_ICredentialProviderFilter == riid)
-	{
-		*ppv = this;
-		reinterpret_cast<IUnknown*>(*ppv)->AddRef();
-		hr = S_OK;
-	}
-	else
-	{
-		*ppv = NULL;
-		hr = E_NOINTERFACE;
-	}
-	return hr;
-	}
-	//#pragma warning(disable:4100)
+	IFACEMETHODIMP Filter(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD flags, GUID* providers,
+		BOOL* allowed, DWORD count) override;
+	IFACEMETHODIMP UpdateRemoteCredential(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* input,
+		CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* output) override;
 
-	public:
-	//Implementation of ICredentialProviderFilter 
-	IFACEMETHODIMP Filter(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
-						  DWORD dwFlags,
-						  GUID* rgclsidProviders,
-						  BOOL* rgbAllow,
-						  DWORD cProviders);
+	friend HRESULT CSample_CreateInstance(REFIID riid, void** ppv);
 
-	IFACEMETHODIMP UpdateRemoteCredential(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION *pcpcsIn,
-										  CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION *pcpcsOut);
-
-	friend HRESULT CSample_CreateInstance(__in REFIID riid, __deref_out void** ppv);
-
-	protected:
+private:
 	CCredentialProviderFilter();
 	~CCredentialProviderFilter();
-
-	private:
 	LONG _cRef;
 };

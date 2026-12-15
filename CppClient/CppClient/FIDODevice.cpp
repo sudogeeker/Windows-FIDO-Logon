@@ -7,18 +7,14 @@
 #include "Convert.h"
 #include "FIDOException.h"
 #include "LocalFidoTypes.h"
-#include "Logger.h"
 
 #include <Windows.h>
-#include <bcrypt.h>
 #include <cbor.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <memory>
 #include <utility>
-
-#pragma comment(lib, "Bcrypt.lib")
 
 namespace
 {
@@ -101,7 +97,7 @@ namespace
 		int Run(fido_dev_t* device, int timeout, bool creating, Operation operation)
 		{
 			if (Check() != FIDO_OK) return stopped;
-			const int configured = SetRemainingTimeout(device, deadlineMs, timeout > 0 ? timeout : kCeremonyTimeoutMs);
+			const int configured = SetRemainingTimeout(device, deadlineMs, timeout);
 			if (configured != FIDO_OK) return configured;
 			fido_dev_set_cancel_callback(device, Cancelled, this);
 			const int result = operation();
@@ -137,7 +133,7 @@ namespace
 	}
 }
 
-std::vector<FIDODevice> FIDODevice::GetDevices(bool log, const std::function<bool()>& shouldContinue, uint64_t deadlineMs)
+std::vector<FIDODevice> FIDODevice::GetDevices(const std::function<bool()>& shouldContinue, uint64_t deadlineMs)
 {
 	Ceremony ceremony{ shouldContinue, deadlineMs };
 	if (ceremony.Check() != FIDO_OK) return {};
@@ -146,11 +142,7 @@ std::vector<FIDODevice> FIDODevice::GetDevices(bool log, const std::function<boo
 	if (!list) return {};
 	size_t found = 0;
 	const int status = fido_dev_info_manifest(list.get(), kMaximumDevices, &found);
-	if (status != FIDO_OK)
-	{
-		if (log) WflError("Unable to enumerate FIDO2 USB devices: " + std::string(fido_strerr(status)));
-		return {};
-	}
+	if (status != FIDO_OK) return {};
 	std::vector<FIDODevice> devices;
 	for (size_t index = 0; index < found; ++index)
 	{
@@ -158,8 +150,12 @@ std::vector<FIDODevice> FIDODevice::GetDevices(bool log, const std::function<boo
 		const fido_dev_info_t* info = fido_dev_info_ptr(list.get(), index);
 		const char* path = info ? fido_dev_info_path(info) : nullptr;
 		if (!path || !IsWindowsUsbHidPath(path)) continue;
-		FIDODevice device(info, log, deadlineMs, shouldContinue);
-		if (device._isFido2 && device._supportsEs256) devices.push_back(std::move(device));
+		FIDODevice device;
+		device._path = path;
+		if (!device.ReadCapabilities(deadlineMs, shouldContinue)) continue;
+		if (const char* value = fido_dev_info_manufacturer_string(info)) device._manufacturer = value;
+		if (const char* value = fido_dev_info_product_string(info)) device._product = value;
+		devices.push_back(std::move(device));
 	}
 	return devices;
 }
@@ -254,37 +250,27 @@ int FIDODevice::SelectByTouch(const std::vector<FIDODevice>& devices, size_t& se
 	return ceremony.stopped;
 }
 
-FIDODevice::FIDODevice(const fido_dev_info_t* info, bool log, uint64_t deadlineMs,
-	const std::function<bool()>& shouldContinue)
+bool FIDODevice::SupportsEs256(size_t count, const std::function<int(size_t)>& algorithm)
 {
-	if (!info) return;
-	if (const char* value = fido_dev_info_path(info)) _path = value;
-	if (const char* value = fido_dev_info_manufacturer_string(info)) _manufacturer = value;
-	if (const char* value = fido_dev_info_product_string(info)) _product = value;
-	const int status = ReadCapabilities(deadlineMs, shouldContinue);
-	if (status != FIDO_OK && log) WflError("Rejected non-CTAP2/ES256 device " + ToString());
+	for (size_t index = 0; index < count; ++index)
+		if (algorithm(index) == COSE_ES256) return true;
+	return count == 0;
 }
 
-int FIDODevice::ReadCapabilities(uint64_t deadlineMs, const std::function<bool()>& shouldContinue)
+bool FIDODevice::ReadCapabilities(uint64_t deadlineMs, const std::function<bool()>& shouldContinue)
 {
 	Ceremony ceremony{ shouldContinue, deadlineMs };
 	int status = FIDO_OK;
 	auto device = ceremony.Open(_path, status);
-	if (!device) return status;
-	_isFido2 = fido_dev_is_fido2(device.get()) != 0;
+	if (!device || !fido_dev_is_fido2(device.get())) return false;
 	_hasPin = fido_dev_has_pin(device.get()) != 0;
-	_hasUV = fido_dev_has_uv(device.get()) != 0 || _hasPin;
-	if (!_isFido2) return FIDO_ERR_UNSUPPORTED_OPTION;
 	fido_cbor_info_t* info = fido_cbor_info_new();
-	if (!info) return FIDO_ERR_INTERNAL;
+	if (!info) return false;
 	status = ceremony.Run(device.get(), 5000, false, [&] { return fido_dev_get_cbor_info(device.get(), info); });
-	if (status == FIDO_OK)
-	{
-		for (size_t index = 0; index < fido_cbor_info_algorithm_count(info); ++index)
-			if (fido_cbor_info_algorithm_cose(info, index) == COSE_ES256) _supportsEs256 = true;
-	}
+	const bool supported = status == FIDO_OK && SupportsEs256(fido_cbor_info_algorithm_count(info),
+		[info](size_t index) { return fido_cbor_info_algorithm_cose(info, index); });
 	fido_cbor_info_free(&info);
-	return status;
+	return supported;
 }
 
 int FIDODevice::Sign(const FIDOSignRequest& request, const std::string& origin, const std::string& pin,
@@ -293,7 +279,7 @@ int FIDODevice::Sign(const FIDOSignRequest& request, const std::string& origin, 
 	response = {};
 	Ceremony ceremony{ shouldContinue, request.deadlineMs };
 	if (ceremony.Check() != FIDO_OK) return ceremony.stopped;
-	if (!_isFido2 || !_supportsEs256 || request.allowCredentials.empty()) return FIDO_ERR_INVALID_ARGUMENT;
+	if (_path.empty() || request.allowCredentials.empty()) return FIDO_ERR_INVALID_ARGUMENT;
 	int status = FIDO_OK;
 	auto device = ceremony.Open(_path, status);
 	if (!device) return status;
@@ -301,17 +287,16 @@ int FIDODevice::Sign(const FIDOSignRequest& request, const std::string& origin, 
 	if (!assertion) return FIDO_ERR_INTERNAL;
 	for (const auto& allowed : request.allowCredentials)
 	{
-		const auto id = Convert::Base64URLDecode(allowed.id);
+		const auto id = Convert::Base64URLDecode(allowed);
 		if (id.empty()) return FIDO_ERR_INVALID_ARGUMENT;
 		if ((status = fido_assert_allow_cred(assertion.get(), id.data(), id.size())) != FIDO_OK) return status;
 	}
-	const std::string clientData = "{\"type\":\"webauthn.get\",\"challenge\":\"" + request.challenge +
-		"\",\"origin\":\"" + origin + "\",\"crossOrigin\":false}";
+	const std::string clientData = request.ClientData(origin);
 	if ((status = fido_assert_set_clientdata(assertion.get(), reinterpret_cast<const unsigned char*>(clientData.data()), clientData.size())) != FIDO_OK ||
 		(status = fido_assert_set_rp(assertion.get(), request.rpId.c_str())) != FIDO_OK ||
 		(status = fido_assert_set_up(assertion.get(), FIDO_OPT_TRUE)) != FIDO_OK ||
 		(status = fido_assert_set_uv(assertion.get(), FIDO_OPT_TRUE)) != FIDO_OK) return status;
-	status = ceremony.Run(device.get(), request.timeout, false, [&] {
+	status = ceremony.Run(device.get(), kCeremonyTimeoutMs, false, [&] {
 		return fido_dev_get_assert(device.get(), assertion.get(), pin.empty() ? nullptr : pin.c_str());
 	});
 	if (status != FIDO_OK) return status;
@@ -321,7 +306,7 @@ int FIDODevice::Sign(const FIDOSignRequest& request, const std::string& origin, 
 		FIDOAssertionData item;
 		const auto id = fido_assert_id_ptr(assertion.get(), index);
 		if (!id && request.allowCredentials.size() == 1 && fido_assert_count(assertion.get()) == 1)
-			item.credentialid = request.allowCredentials.front().id;
+			item.credentialid = request.allowCredentials.front();
 		else item.credentialid = Convert::Base64URLEncode(id, fido_assert_id_len(assertion.get(), index));
 		if (item.credentialid.empty()) return FIDO_ERR_INVALID_CREDENTIAL;
 		item.authenticatordata = Convert::Base64URLEncode(fido_assert_authdata_raw_ptr(assertion.get(), index), fido_assert_authdata_raw_len(assertion.get(), index));
@@ -332,12 +317,12 @@ int FIDODevice::Sign(const FIDOSignRequest& request, const std::string& origin, 
 	return response.assertions.empty() ? FIDO_ERR_NO_CREDENTIALS : FIDO_OK;
 }
 
-std::optional<FIDORegistrationResponse> FIDODevice::Register(const FIDORegistrationRequest& request,
+FIDORegistrationResponse FIDODevice::Register(const FIDORegistrationRequest& request,
 	const std::string& origin, const std::string& pin, const std::function<bool()>& shouldContinue)
 {
 	Ceremony ceremony{ shouldContinue, request.deadlineMs };
 	if (ceremony.Check() != FIDO_OK) throw FIDOException(ceremony.stopped);
-	if (!_isFido2 || !_supportsEs256 || !request.residentKey || !request.userVerification)
+	if (_path.empty())
 		throw FIDOException(FIDO_ERR_UNSUPPORTED_OPTION, "A CTAP2 ES256 discoverable credential with UV is required.");
 	int status = FIDO_OK;
 	auto device = ceremony.Open(_path, status);
@@ -362,7 +347,7 @@ std::optional<FIDORegistrationResponse> FIDODevice::Register(const FIDORegistrat
 		if ((status = fido_cred_exclude(credential.get(), id.data(), id.size())) != FIDO_OK)
 			throw FIDOException(status, "Unable to configure the duplicate-key exclusion list.");
 	}
-	status = ceremony.Run(device.get(), request.timeout, true, [&] {
+	status = ceremony.Run(device.get(), kCeremonyTimeoutMs, true, [&] {
 		return fido_dev_make_cred(device.get(), credential.get(), pin.empty() ? nullptr : pin.c_str());
 	});
 	if (status != FIDO_OK) throw FIDOException(status, "Credential creation failed.");
@@ -370,33 +355,22 @@ std::optional<FIDORegistrationResponse> FIDODevice::Register(const FIDORegistrat
 	FIDORegistrationResponse response;
 	response.credentialId = Convert::Base64URLEncode(fido_cred_id_ptr(credential.get()), fido_cred_id_len(credential.get()));
 	response.clientDataJSON = Convert::Base64URLEncode(reinterpret_cast<const unsigned char*>(clientData.data()), clientData.size());
-	response.authenticatorAttachment = "cross-platform";
 	response.attestationObject = BuildAttestationObject(credential.get());
 	if (response.credentialId.empty() || response.attestationObject.empty())
 		throw FIDOException(FIDO_ERR_INTERNAL, "Authenticator returned incomplete registration data.");
 	return response;
 }
 
-void FIDODevice::SetPin(const std::string& newPin, const std::string& oldPin, uint64_t deadlineMs)
+void FIDODevice::SetInitialPin(const std::string& newPin, uint64_t deadlineMs, const std::function<bool()>& shouldContinue)
 {
 	if (newPin.empty()) throw FIDOException(FIDO_ERR_INVALID_ARGUMENT, "A non-empty PIN is required.");
 	int status = FIDO_OK;
-	const std::function<bool()> noCancellation;
-	Ceremony ceremony{ noCancellation, deadlineMs };
+	Ceremony ceremony{ shouldContinue, deadlineMs };
 	auto device = ceremony.Open(_path, status);
 	if (!device) throw FIDOException(status, "Unable to open the FIDO2 USB device.");
-	status = fido_dev_set_pin(device.get(), newPin.c_str(), oldPin.empty() ? nullptr : oldPin.c_str());
+	status = ceremony.Run(device.get(), 5000, true, [&] { return fido_dev_set_pin(device.get(), newPin.c_str(), nullptr); });
 	if (status != FIDO_OK) throw FIDOException(status, "Unable to set the security-key PIN.");
 	_hasPin = true;
-	_hasUV = true;
-}
-
-std::string FIDODevice::GenerateRandomAsBase64URL(long size)
-{
-	if (size <= 0 || size > 4096) return {};
-	std::vector<unsigned char> bytes(static_cast<size_t>(size));
-	if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return {};
-	return Convert::Base64URLEncode(bytes);
 }
 
 std::string FIDODevice::ToString() const

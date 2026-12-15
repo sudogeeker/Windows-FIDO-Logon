@@ -5,6 +5,9 @@
 #include "FIDOException.h"
 #include "FIDORegistrationRequest.h"
 #include "LocalAccount.h"
+#include "Secret.h"
+#include "SignIn.h"
+#include "WindowsAssertion.h"
 
 #include <Windows.h>
 #include <objbase.h>
@@ -50,47 +53,6 @@ namespace
 		OnUi(owner, [&] { result = MessageBoxW(owner, text.c_str(), title.c_str(), flags); });
 		return result;
 	}
-	constexpr wchar_t kOurFilterGuid[] = L"{54B25B17-C7AE-4C2B-B3C4-E3B29A73D9B1}";
-	constexpr wchar_t kFilterRegistry[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Provider Filters";
-
-	struct FilterConflict
-	{
-		std::wstring clsid;
-		std::wstring name;
-	};
-
-	std::optional<FilterConflict> FindConflictingFilter()
-	{
-		HKEY key = nullptr;
-		const LONG opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kFilterRegistry, 0, KEY_READ | KEY_WOW64_64KEY, &key);
-		if (opened == ERROR_FILE_NOT_FOUND) return std::nullopt;
-		if (opened != ERROR_SUCCESS) throw std::runtime_error("Unable to inspect installed Credential Provider Filters.");
-		for (DWORD index = 0;; ++index)
-		{
-			wchar_t name[128]{};
-			DWORD length = ARRAYSIZE(name);
-			const LONG status = RegEnumKeyExW(key, index, name, &length, nullptr, nullptr, nullptr, nullptr);
-			if (status == ERROR_NO_MORE_ITEMS) break;
-			if (status != ERROR_SUCCESS) { RegCloseKey(key); throw std::runtime_error("Unable to enumerate Credential Provider Filters."); }
-			if (_wcsicmp(name, kOurFilterGuid) == 0 || localfido::IsWindowsGenericFilter(name)) continue;
-			HKEY filter = nullptr;
-			std::wstring displayName = L"Unknown provider filter";
-			if (RegOpenKeyExW(key, name, 0, KEY_READ | KEY_WOW64_64KEY, &filter) == ERROR_SUCCESS)
-			{
-				wchar_t value[256]{};
-				DWORD bytes = sizeof(value);
-				DWORD type = 0;
-				if (RegQueryValueExW(filter, nullptr, nullptr, &type, reinterpret_cast<LPBYTE>(value), &bytes) == ERROR_SUCCESS &&
-					(type == REG_SZ || type == REG_EXPAND_SZ) && value[0] != L'\0')
-					displayName = value;
-				RegCloseKey(filter);
-			}
-			RegCloseKey(key);
-			return FilterConflict{ name, displayName };
-		}
-		RegCloseKey(key);
-		return std::nullopt;
-	}
 
 	int DpiFor(HWND window)
 	{
@@ -106,13 +68,6 @@ namespace
 	HMENU ControlId(int value)
 	{
 		return reinterpret_cast<HMENU>(static_cast<INT_PTR>(value));
-	}
-
-	template<typename Character>
-	void ClearSecret(std::basic_string<Character>& value)
-	{
-		if (!value.empty()) SecureZeroMemory(value.data(), value.size() * sizeof(Character));
-		value.clear();
 	}
 
 	struct Secrets
@@ -258,7 +213,7 @@ namespace
 
 	std::optional<size_t> ChooseDevice(HWND owner, const std::vector<FIDODevice>& devices, const std::wstring& purpose)
 	{
-		if (devices.empty()) { Error(owner, L"No compatible CTAP2 ES256 USB security key was found."); return std::nullopt; }
+		if (devices.empty()) { Error(owner, L"No compatible USB security key was found."); return std::nullopt; }
 		if (devices.size() == 1) return 0;
 		std::wstring message = purpose + L"\r\n";
 		for (size_t index = 0; index < devices.size(); ++index)
@@ -312,9 +267,9 @@ namespace
 		};
 		for (const auto& target : targets)
 		{
-			const bool small = target.first == ICON_SMALL;
-			const int width = GetSystemMetricsForDpi(small ? SM_CXSMICON : SM_CXICON, dpi);
-			const int height = GetSystemMetricsForDpi(small ? SM_CYSMICON : SM_CYICON, dpi);
+			const bool isSmallIcon = target.first == ICON_SMALL;
+			const int width = GetSystemMetricsForDpi(isSmallIcon ? SM_CXSMICON : SM_CXICON, dpi);
+			const int height = GetSystemMetricsForDpi(isSmallIcon ? SM_CYSMICON : SM_CYICON, dpi);
 			// Load the matching ICO frame on each monitor instead of scaling a 32px HICON.
 			const auto icon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP_ICON),
 				IMAGE_ICON, width, height, LR_DEFAULTCOLOR));
@@ -333,8 +288,7 @@ namespace
 		localfido::AccountStatus status;
 		localfido::BrokerClient broker;
 		LRESULT selectedItem;
-		explicit Operation(AppState& app) : ui(app), window(app.window), username(app.username), sid(app.sid),
-			status(app.status), selectedItem(SendMessageW(app.list, LB_GETCURSEL, 0, 0)) {}
+		explicit Operation(AppState& app);
 		bool Continue() const { return !ui.cancelRequested.load(); }
 	};
 
@@ -344,11 +298,7 @@ namespace
 		std::string id;
 		~PendingSession()
 		{
-			if (!id.empty())
-			{
-				try { broker.CancelSession(id); }
-				catch (...) {}
-			}
+			broker.CancelSession(id);
 		}
 	};
 
@@ -366,16 +316,20 @@ namespace
 		const bool available = !busy && app.statusLoaded && app.approvalId.empty();
 		const auto count = app.status.credentials.size();
 		const bool selected = available && static_cast<size_t>(SendMessageW(app.list, LB_GETCURSEL, 0, 0)) < count;
-		const bool lastProtected = app.status.enforced && count == 1;
+		const bool lastProtected = app.status.enforced && count <= app.status.MinimumKeys();
 		EnableWindow(app.list, available);
 		EnableWindow(app.addButton, available && count < localfido::kMaximumCredentialsPerAccount);
 		EnableWindow(app.testButton, selected);
 		EnableWindow(app.removeButton, selected && !lastProtected);
-		EnableWindow(app.enableButton, available && !app.status.enforced && count > 0);
+		EnableWindow(app.enableButton, available && !app.status.enforced && count >= app.status.MinimumKeys());
 		EnableWindow(app.disableButton, available && app.status.enforced);
 		EnableWindow(app.refreshButton, (!busy && app.approvalId.empty()) || (app.cancellable && !app.cancelRequested));
-		if (!busy) SetWindowTextW(app.progress, lastProtected ?
-			L"MFA requires at least one key. Add another key or disable MFA before removal." : L"");
+		if (!busy)
+		{
+			const bool backup = app.status.requireBackupKey && (lastProtected || count < app.status.MinimumKeys());
+			SetWindowTextW(app.progress, backup ? L"Policy requires two registered security keys while MFA is enabled." :
+				lastProtected ? L"MFA requires at least one key. Add another key or disable MFA before removal." : L"");
+		}
 	}
 
 	struct UsbWait
@@ -400,11 +354,25 @@ namespace
 		}
 	};
 
+	Operation::Operation(AppState& app) : ui(app), window(app.window), username(app.username), sid(app.sid),
+		status(app.status), selectedItem(SendMessageW(app.list, LB_GETCURSEL, 0, 0))
+	{
+		broker.verifyManagement = [this](const auto& challenge, auto& assertion, std::wstring& error)
+		{
+			UsbWait wait(*this, L"Follow the Windows prompt to verify a registered security key.");
+			const HRESULT result = localfido::WindowsAssertion(window, challenge, assertion, [this] { return Continue(); });
+			if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) error = L"Security key verification was canceled.";
+			else if (result == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) error = L"Security key verification timed out. Try again.";
+			else if (FAILED(result)) error = L"Windows could not verify your security key. Connect a registered key and try again.";
+			return SUCCEEDED(result) && Continue();
+		};
+	}
+
 	void CancelOperation(AppState& app)
 	{
 		app.cancelRequested = true;
 		EnableWindow(app.refreshButton, FALSE);
-		SetWindowTextW(app.progress, L"Cancelling USB operation...");
+		SetWindowTextW(app.progress, L"Canceling...");
 	}
 
 	bool StartOperation(AppState& app, const std::function<void()>& work)
@@ -598,7 +566,7 @@ namespace
 	std::vector<FIDODevice> FindDevices(Operation& app)
 	{
 		UsbWait wait(app, L"Finding USB security keys...");
-		return FIDODevice::GetDevices(false, [&] { return app.Continue(); });
+		return FIDODevice::GetDevices([&] { return app.Continue(); });
 	}
 
 	bool OfferUsbApproval(Operation& app)
@@ -667,7 +635,7 @@ namespace
 		if (!device.HasPin())
 		{
 			Progress(app.window, L"Setting security-key PIN...");
-			device.SetPin(secrets.pin, "", registration.deadlineMs);
+			device.SetInitialPin(secrets.pin, registration.deadlineMs, [&] { return app.Continue(); });
 		}
 
 		FIDORegistrationRequest request;
@@ -678,27 +646,22 @@ namespace
 		request.userDisplayName = request.userName;
 		request.userId = registration.userId;
 		request.challenge = registration.challenge;
-		request.type = "webauthn";
-		request.pubKeyCredParams = { {"public-key", COSE_ES256} };
 		request.excludeCredentials = registration.excludeCredentials;
-		request.residentKey = true;
-		request.userVerification = true;
-		std::optional<FIDORegistrationResponse> created;
+		FIDORegistrationResponse created;
 		{
 			UsbWait wait(app, L"Touch the new security key to register it...");
 			created = device.Register(request, registration.origin, secrets.pin, [&] { return app.Continue(); });
 		}
 		ClearSecret(secrets.pin);
-		if (!created) throw std::runtime_error("The authenticator did not return a credential.");
 		Progress(app.window, L"Saving the credential...");
 		const bool committed = app.broker.CommitRegistration(registration.sessionId, Convert::ToString(label),
-			created->attestationObject, created->clientDataJSON, error);
+			created.attestationObject, created.clientDataJSON, error);
 		pending.id.clear();
 		if (!committed)
 		{
 			const bool refreshed = Refresh(app, false);
 			if (!refreshed || std::none_of(app.status.credentials.begin(), app.status.credentials.end(),
-				[&](const auto& record) { return record.credentialId == created->credentialId; }))
+				[&](const auto& record) { return record.credentialId == created.credentialId; }))
 			{
 				Error(app.window, error + L"\r\n\r\nThe key created a credential, but enrollment could not be confirmed. "
 					L"Refresh and check the key before trying again.");
@@ -763,12 +726,16 @@ namespace
 		{
 			Error(app.window, L"Select a security key to remove."); return false;
 		}
-		if (app.status.enforced && app.status.credentials.size() == 1) return false;
+		if (app.status.enforced && app.status.credentials.size() <= app.status.MinimumKeys()) return false;
 		Secrets secrets;
+		const auto& key = app.status.credentials[static_cast<size_t>(selectedItem)];
+		if (ShowMessage(app.window, L"Remove this key from " + app.username + L"?\r\n\r\n" +
+			KeyDescription(key, static_cast<size_t>(selectedItem)), L"Remove security key",
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
 		if (!Prompt(app.window, L"Authorize removal", L"Enter your current Windows password:", true, secrets.password)) return false;
 		std::wstring error;
 		const bool removed = app.broker.RemoveCredentialWithPassword(app.sid, app.username, secrets.password,
-			app.status.credentials[static_cast<size_t>(selectedItem)].credentialId, error);
+			key.credentialId, error);
 		ClearSecret(secrets.password);
 		if (!removed) { Error(app.window, error); Refresh(app, false); return false; }
 		return Refresh(app);
@@ -777,9 +744,10 @@ namespace
 	void ChangePolicy(Operation& app, bool enabled)
 	{
 		if (!Refresh(app) || app.status.enforced == enabled) return;
-		if (enabled && app.status.credentials.empty())
+		if (enabled && app.status.credentials.size() < app.status.MinimumKeys())
 		{
-			Error(app.window, L"Register at least one security key before enabling MFA.");
+			Error(app.window, app.status.requireBackupKey ? L"Register two security keys before enabling MFA." :
+				L"Register at least one security key before enabling MFA.");
 			return;
 		}
 		bool allowFilterConflict = false;
@@ -792,7 +760,7 @@ namespace
 		}
 		if (enabled)
 		{
-			if (const auto conflict = FindConflictingFilter())
+			if (const auto conflict = localfido::FindConflictingFilter())
 			{
 				const std::wstring warning = L"Another Credential Provider Filter is registered:\r\n" + conflict->name +
 					L"\r\n" + conflict->clsid +
@@ -802,9 +770,18 @@ namespace
 				allowFilterConflict = true;
 			}
 		}
+		std::wstring message;
+		if (enabled)
+		{
+			const auto policy = localfido::SignInPolicy::Read();
+			message = L"You will need a security key to sign in and unlock this PC.";
+			if (policy.protectRdp) message += L" This includes remote sign-in when this PC shows the Windows sign-in screen.";
+			if (policy.protectCredUI) message += L" Some Windows credential prompts will also require your key.";
+			message += L"\r\n\r\n";
+		}
+		message += L"Enter the Windows password for " + app.username + L":";
 		Secrets secrets;
-		if (!Prompt(app.window, enabled ? L"Authorize MFA enablement" : L"Authorize MFA disablement",
-			L"Enter the Windows password for " + app.username + L":", true, secrets.password)) return;
+		if (!Prompt(app.window, enabled ? L"Enable MFA" : L"Disable MFA", message, true, secrets.password)) return;
 		Progress(app.window, enabled ? L"Enabling MFA..." : L"Disabling MFA...");
 		if (!localfido::IsCurrentProcessElevated())
 		{
@@ -848,7 +825,7 @@ namespace
 		if (approval.action == "enable")
 		{
 			if (approval.credentialCount == 1) question += L"\r\n\r\nOnly one key is registered. Losing it could lock out this user.";
-			const auto conflict = FindConflictingFilter();
+			const auto conflict = localfido::FindConflictingFilter();
 			if (conflict)
 			{
 				if (!approval.allowFilterConflict) { Error(app.window, L"Filter configuration changed. Request approval again."); return; }

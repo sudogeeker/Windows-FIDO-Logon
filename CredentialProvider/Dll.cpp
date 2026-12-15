@@ -27,18 +27,16 @@
 static LONG g_cRef = 0;   // global dll reference count
 HINSTANCE g_hinst = nullptr; // global dll hinstance
 
-extern HRESULT CSample_CreateInstance(__in REFIID riid, __deref_out void** ppv);
+extern HRESULT CSample_CreateInstance(REFIID riid, void** ppv);
 EXTERN_C GUID CLSID_CSample;
 
 class CClassFactory : public IClassFactory
 {
 public:
-	CClassFactory() : _cRef(1)
-	{}
+	CClassFactory() { DllAddRef(); }
 
 	// IUnknown
-#pragma warning( disable : 4838 )
-	IFACEMETHODIMP QueryInterface(__in REFIID riid, __deref_out void** ppv) noexcept
+	IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override
 	{
 		static const QITAB qit[] =
 		{
@@ -62,63 +60,34 @@ public:
 	}
 
 	// IClassFactory
-	IFACEMETHODIMP CreateInstance(__in IUnknown* pUnkOuter, __in REFIID riid, __deref_out void** ppv)
+	IFACEMETHODIMP CreateInstance(IUnknown* outer, REFIID riid, void** ppv) override
 	{
-		HRESULT hr;
-		if (!pUnkOuter)
-		{
-			hr = CSample_CreateInstance(riid, ppv);
-		}
-		else
-		{
-			*ppv = nullptr;
-			hr = CLASS_E_NOAGGREGATION;
-		}
-		return hr;
+		if (!ppv) return E_POINTER;
+		*ppv = nullptr;
+		return outer ? CLASS_E_NOAGGREGATION : CSample_CreateInstance(riid, ppv);
 	}
 
-	IFACEMETHODIMP LockServer(__in BOOL bLock)
+	IFACEMETHODIMP LockServer(BOOL lock) override
 	{
-		if (bLock)
-		{
-			DllAddRef();
-		}
-		else
-		{
-			DllRelease();
-		}
+		if (lock) DllAddRef();
+		else DllRelease();
 		return S_OK;
 	}
 
 private:
-	~CClassFactory()
-	{}
-	long _cRef;
+	~CClassFactory() { DllRelease(); }
+	LONG _cRef = 1;
 };
 
-HRESULT CClassFactory_CreateInstance(__in REFCLSID rclsid, __in REFIID riid, __deref_out void** ppv)
+STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv)
 {
+	if (!ppv) return E_POINTER;
 	*ppv = nullptr;
-
-	HRESULT hr;
-
-	if (CLSID_CSample == rclsid)
-	{
-		CClassFactory* pcf = new (std::nothrow) CClassFactory();
-		if (pcf)
-		{
-			hr = pcf->QueryInterface(riid, ppv);
-			pcf->Release();
-		}
-		else
-		{
-			hr = E_OUTOFMEMORY;
-		}
-	}
-	else
-	{
-		hr = CLASS_E_CLASSNOTAVAILABLE;
-	}
+	if (CLSID_CSample != rclsid) return CLASS_E_CLASSNOTAVAILABLE;
+	auto factory = new (std::nothrow) CClassFactory();
+	if (!factory) return E_OUTOFMEMORY;
+	const HRESULT hr = factory->QueryInterface(riid, ppv);
+	factory->Release();
 	return hr;
 }
 
@@ -134,29 +103,12 @@ void DllRelease() noexcept
 
 STDAPI DllCanUnloadNow()
 {
-	return (g_cRef > 0) ? S_FALSE : S_OK;
+	return InterlockedCompareExchange(&g_cRef, 0, 0) == 0 ? S_OK : S_FALSE;
 }
 
-STDAPI DllGetClassObject(__in REFCLSID rclsid, __in REFIID riid, __deref_out void** ppv)
+STDAPI_(BOOL) DllMain(HINSTANCE hinstDll, DWORD reason, void*)
 {
-	return CClassFactory_CreateInstance(rclsid, riid, ppv);
-}
-
-STDAPI_(BOOL) DllMain(__in HINSTANCE hinstDll, __in DWORD dwReason, __in void*)
-{
-	switch (dwReason)
-	{
-		case DLL_PROCESS_ATTACH:
-			DisableThreadLibraryCalls(hinstDll);
-			break;
-		case DLL_PROCESS_DETACH:
-		case DLL_THREAD_ATTACH:
-		case DLL_THREAD_DETACH:
-		default:
-			break;
-	}
-
-	g_hinst = hinstDll;
+	if (reason == DLL_PROCESS_ATTACH) g_hinst = hinstDll;
 	return TRUE;
 }
 

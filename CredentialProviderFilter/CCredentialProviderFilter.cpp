@@ -2,12 +2,11 @@
 #include "CCredentialProviderFilter.h"
 #include "FilterPolicy.h"
 #include "guid.h"
-#include "RegistryReader.h"
 
 #include <new>
 #include <unknwn.h>
 
-HRESULT CSample_CreateInstance(__in REFIID riid, __deref_out void** ppv)
+HRESULT CSample_CreateInstance(REFIID riid, void** ppv)
 {
 	if (!ppv) return E_INVALIDARG;
 	*ppv = nullptr;
@@ -18,17 +17,21 @@ HRESULT CSample_CreateInstance(__in REFIID riid, __deref_out void** ppv)
 	return result;
 }
 
-HRESULT CCredentialProviderFilter::Filter(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD,
+HRESULT CCredentialProviderFilter::Filter(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD flags,
 	GUID* providers, BOOL* allowed, DWORD count)
 {
-	return localfido::FilterProviders(scenario, GetSystemMetrics(SM_REMOTESESSION) != 0, CLSID_WINDOWS_FIDO_LOGON,
-		providers, allowed, count, RegistryReader::FilterEnabled);
+	const auto mode = localfido::SignInPolicy::Read().Mode(scenario, flags, localfido::RemoteSession());
+	return localfido::FilterProviders(mode, CLSID_WINDOWS_FIDO_LOGON, providers, allowed, count);
 }
 
 HRESULT CCredentialProviderFilter::UpdateRemoteCredential(
-	const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION*, CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION*)
+	const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* input, CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* output)
 {
-	return E_NOTIMPL;
+	if (!input || !output || input == output) return E_INVALIDARG;
+	*output = {};
+	if (localfido::SignInPolicy::Read().Mode(CPUS_LOGON, 0, true) != localfido::SignInMode::Fido) return E_NOTIMPL;
+	try { return localfido::RedirectRemoteIdentity(*input, CLSID_WINDOWS_FIDO_LOGON, *output); }
+	catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 }
 
 CCredentialProviderFilter::CCredentialProviderFilter() : _cRef(1) { DllAddRef(); }

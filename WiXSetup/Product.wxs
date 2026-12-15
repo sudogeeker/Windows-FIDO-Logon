@@ -68,6 +68,10 @@
                                   RestartServiceDelayInSeconds="1" />
             </ServiceInstall>
             <ServiceControl Id="BrokerServiceControl" Name="WindowsFidoLogonBroker" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+            <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\WindowsFidoLogonBroker" ForceDeleteOnUninstall="yes">
+              <RegistryValue Name="EventMessageFile" Type="expandable" Value="%SystemRoot%\System32\EventCreate.exe" />
+              <RegistryValue Name="TypesSupported" Type="integer" Value="6" />
+            </RegistryKey>
             <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\WindowsFidoLogonBroker"
                          ForceCreateOnInstall="yes" ForceDeleteOnUninstall="yes">
               <PermissionEx Sddl="O:SYG:SYD:P(A;;KA;;;SY)(A;;KR;;;BA)(A;;KR;;;BU)" />

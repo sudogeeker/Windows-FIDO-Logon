@@ -23,21 +23,16 @@
 
 constexpr auto CONFIG_REGISTRY_PATH = L"SOFTWARE\\WindowsFidoLogon";
 constexpr auto ENFORCED_SIDS_REGISTRY_VALUE = L"EnforcedSids";
-constexpr auto LAST_USER_REGISTRY_PATH = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\LogonUI";
+constexpr auto POLICY_REGISTRY_PATH = L"SOFTWARE\\Policies\\WindowsFidoLogon";
 
 class RegistryReader
 {
 public:
 
-	RegistryReader(const std::wstring& pathToKey) noexcept;
-
-	std::wstring path;
-
-	std::wstring GetWString(std::wstring name) noexcept;
-
-	bool GetBool(std::wstring name) noexcept;
-
 	static std::optional<bool> FilterEnabled() noexcept;
-
-	std::vector<std::wstring> GetMultiSZ(const std::wstring& valueName) noexcept;
+	static bool EnforcementDisabled() noexcept;
+	static bool PolicyEnabled(const wchar_t* name, bool defaultEnabled = false) noexcept;
+	static bool UseHostUsbForRdp() noexcept;
+	static std::optional<std::vector<std::wstring>> EnforcedSids();
+	static bool AllowsPasswordOnly(const std::wstring& sid);
 };

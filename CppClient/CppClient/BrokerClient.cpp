@@ -2,9 +2,13 @@
 #include "BrokerPipeIo.h"
 
 #include "Convert.h"
+#include "RegistryReader.h"
+#include "Secret.h"
 
 #include <Windows.h>
 #include <winsvc.h>
+#include <algorithm>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <utility>
@@ -14,14 +18,6 @@ using json = nlohmann::json;
 
 namespace
 {
-	void ClearJsonSecret(json& value, const char* name) noexcept
-	{
-		if (!value.contains(name) || !value[name].is_string()) return;
-		auto& secret = value[name].get_ref<std::string&>();
-		if (!secret.empty()) SecureZeroMemory(secret.data(), secret.size());
-		secret.clear();
-	}
-
 	bool IsRunningSystemBroker(DWORD processId)
 	{
 		SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
@@ -45,11 +41,8 @@ namespace
 
 	bool IsTrustedPipeServer(HANDLE pipe)
 	{
-		using GetServerProcessId = BOOL(WINAPI*)(HANDLE, PULONG);
-		const auto function = reinterpret_cast<GetServerProcessId>(
-			GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetNamedPipeServerProcessId"));
 		ULONG processId = 0;
-		if (!function || !function(pipe, &processId) || !processId || !IsRunningSystemBroker(processId)) return false;
+		if (!GetNamedPipeServerProcessId(pipe, &processId) || !processId || !IsRunningSystemBroker(processId)) return false;
 		HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
 		if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
 		HANDLE token = nullptr;
@@ -95,128 +88,114 @@ namespace
 		return record;
 	}
 
-	ULONGLONG ReadDeadline(const json& value, ULONGLONG started)
+	ULONGLONG ReadDeadline(const json& value)
 	{
-		if (value.contains("expiresAtMs") && !value.at("expiresAtMs").is_number_unsigned())
-			throw std::runtime_error("invalid Broker deadline");
-		const auto expiresAt = value.value("expiresAtMs", started + localfido::kSessionLifetimeMs);
-		const auto deadline = localfido::DeviceDeadline(expiresAt, GetTickCount64());
+		const auto& expiresAt = value.at("expiresAtMs");
+		if (!expiresAt.is_number_unsigned()) throw std::runtime_error("invalid Broker deadline");
+		const auto deadline = localfido::DeviceDeadline(expiresAt.get<ULONGLONG>(), GetTickCount64());
 		if (!deadline) throw std::runtime_error("expired Broker challenge");
 		return deadline;
 	}
 
-	bool ParseAuthenticationChallenge(const json& value, localfido::AuthenticationChallenge& result, ULONGLONG started)
+	void ParseAuthenticationChallenge(const json& value, localfido::AuthenticationChallenge& result)
 	{
 		result = {};
 		result.enforced = value.at("enforced").get<bool>();
-		if (!result.enforced) return true;
+		if (!result.enforced) return;
 		result.sessionId = value.at("sessionId").get<std::string>();
-		result.rpId = value.at("rpId").get<std::string>();
 		result.origin = value.at("origin").get<std::string>();
-		result.request.rpId = result.rpId;
+		result.request.rpId = value.at("rpId").get<std::string>();
 		result.request.challenge = value.at("challenge").get<std::string>();
-		result.request.userVerification = "required";
-		result.request.type = "webauthn";
-		result.request.deadlineMs = ReadDeadline(value, started);
+		result.request.deadlineMs = ReadDeadline(value);
 		const auto& ids = value.at("credentialIds");
 		if (!ids.is_array() || ids.empty() || ids.size() > localfido::kMaximumCredentialsPerAccount)
 			throw std::runtime_error("invalid list of credentials");
 		for (const auto& id : ids)
 		{
-			AllowCredential credential;
-			credential.id = id.get<std::string>();
-			credential.transports = { "usb" };
-			result.request.allowCredentials.push_back(std::move(credential));
+			result.request.allowCredentials.push_back(id.get<std::string>());
 		}
-		return true;
 	}
 
-	bool ParseRegistrationChallenge(const json& value, localfido::RegistrationChallenge& result, ULONGLONG started)
+	void ParseRegistrationChallenge(const json& value, localfido::RegistrationChallenge& result)
 	{
 		result = {};
-		result.deadlineMs = ReadDeadline(value, started);
+		result.deadlineMs = ReadDeadline(value);
 		result.sessionId = value.at("sessionId").get<std::string>();
 		result.rpId = value.at("rpId").get<std::string>();
 		result.origin = value.at("origin").get<std::string>();
 		result.challenge = value.at("challenge").get<std::string>();
 		result.userId = value.at("userId").get<std::string>();
 		result.excludeCredentials = value.value("excludeCredentials", std::vector<std::string>{});
-		return true;
 	}
 }
 
-bool localfido::BrokerClient::Call(const json& request, json& response, std::wstring& error)
+bool localfido::BrokerClient::Call(json request, json& response, std::wstring& error, DWORD timeout)
 {
+	PasswordGuard wipe(request);
 	error.clear();
-	if (!WaitNamedPipeW(kBrokerPipeName, 3000))
+	const auto deadline = GetTickCount64() + (std::min)(timeout, 3000ul);
+	HANDLE pipe = INVALID_HANDLE_VALUE;
+	while (pipe == INVALID_HANDLE_VALUE)
 	{
-		error = L"Windows FIDO Logon Broker is unavailable.";
-		return false;
+		pipe = CreateFileW(kBrokerPipeName, kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
+			FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+		if (pipe != INVALID_HANDLE_VALUE) break;
+		const DWORD reason = GetLastError();
+		const auto now = GetTickCount64();
+		if (reason != ERROR_PIPE_BUSY || now >= deadline || !WaitNamedPipeW(kBrokerPipeName, static_cast<DWORD>(deadline - now)))
+		{
+			error = L"Windows FIDO Logon Broker is unavailable.";
+			return false;
+		}
 	}
-	HANDLE pipe = CreateFileW(kBrokerPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-		FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-	if (pipe == INVALID_HANDLE_VALUE)
-	{
-		error = L"Unable to connect to Windows FIDO Logon Broker.";
-		return false;
-	}
+	std::unique_ptr<void, decltype(&CloseHandle)> ownedPipe(pipe, CloseHandle);
 	if (!IsTrustedPipeServer(pipe))
 	{
-		CloseHandle(pipe);
 		error = L"The local Broker pipe is not owned by LocalSystem.";
 		return false;
 	}
 	DWORD mode = PIPE_READMODE_MESSAGE;
 	if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr))
 	{
-		CloseHandle(pipe);
 		error = L"Unable to configure the local Broker pipe.";
 		return false;
 	}
-	json envelope = request;
-	envelope["version"] = kBrokerProtocolVersion;
 	std::string serialized;
+	SecretGuard serializedGuard(serialized);
 	try
 	{
-		serialized = envelope.dump();
+		request["version"] = kBrokerProtocolVersion;
+		serialized = request.dump();
 	}
 	catch (...)
 	{
-		ClearJsonSecret(envelope, "password");
-		CloseHandle(pipe);
 		error = L"Unable to serialize Broker request.";
 		return false;
 	}
-	ClearJsonSecret(envelope, "password");
 	if (serialized.size() > kMaxBrokerMessageBytes)
 	{
-		SecureZeroMemory(serialized.data(), serialized.size());
-		CloseHandle(pipe);
 		error = L"Broker request is too large.";
 		return false;
 	}
 	DWORD written = 0;
-	if (!TransferBrokerMessage(pipe, serialized.data(), static_cast<DWORD>(serialized.size()), written, true) || written != serialized.size())
+	if (!TransferBrokerMessage(pipe, serialized.data(), static_cast<DWORD>(serialized.size()), written, true, timeout) || written != serialized.size())
 	{
-		SecureZeroMemory(serialized.data(), serialized.size());
-		CloseHandle(pipe);
 		error = L"Unable to write Broker request.";
 		return false;
 	}
-	SecureZeroMemory(serialized.data(), serialized.size());
+	ClearSecret(serialized);
 	std::vector<char> buffer(kMaxBrokerMessageBytes);
 	DWORD read = 0;
-	if (!TransferBrokerMessage(pipe, buffer.data(), static_cast<DWORD>(buffer.size()), read, false))
+	if (!TransferBrokerMessage(pipe, buffer.data(), static_cast<DWORD>(buffer.size()), read, false, timeout))
 	{
 		const bool timedOut = GetLastError() == ERROR_SEM_TIMEOUT;
-		CloseHandle(pipe);
 		error = timedOut ? L"The Broker did not respond within 15 seconds. Refresh account status before retrying." : L"Unable to read Broker response.";
 		return false;
 	}
 	char acknowledgement = 1;
 	DWORD acknowledgementSize = 0;
-	(void)TransferBrokerMessage(pipe, &acknowledgement, 1, acknowledgementSize, true, 1000);
-	CloseHandle(pipe);
+	(void)TransferBrokerMessage(pipe, &acknowledgement, 1, acknowledgementSize, true, (std::min)(timeout, 1000ul));
+	ownedPipe.reset();
 	try
 	{
 		response = json::parse(buffer.begin(), buffer.begin() + read);
@@ -244,6 +223,7 @@ bool localfido::BrokerClient::GetStatus(const std::wstring& sid, AccountStatus& 
 		AccountStatus parsed;
 		parsed.found = response.at("found").get<bool>();
 		parsed.enforced = response.at("enforced").get<bool>();
+		parsed.requireBackupKey = response.value("requireBackupKey", false);
 		if (parsed.found)
 		{
 			parsed.username = Convert::ToWString(response.at("username").get<std::string>());
@@ -266,23 +246,22 @@ bool localfido::BrokerClient::GetStatus(const std::wstring& sid, AccountStatus& 
 bool localfido::BrokerClient::BeginAuthentication(const std::wstring& sid, AuthenticationChallenge& challenge, std::wstring& error)
 {
 	json response;
-	const auto started = GetTickCount64();
 	if (!Call({ {"op", "begin_auth"}, {"sid", Convert::ToString(sid)} }, response, error)) return false;
-	try { return ParseAuthenticationChallenge(response, challenge, started); }
+	try { ParseAuthenticationChallenge(response, challenge); return true; }
 	catch (...) { error = L"Broker returned an invalid authentication challenge."; return false; }
 }
 
 bool localfido::BrokerClient::BeginTest(const std::wstring& sid, AuthenticationChallenge& challenge, std::wstring& error,
 	const std::string& credentialId)
 {
+	if (credentialId.empty()) { error = L"Select a registered key to test."; return false; }
 	json response;
-	const auto started = GetTickCount64();
 	if (!Call({ {"op", "begin_test"}, {"sid", Convert::ToString(sid)}, {"credentialId", credentialId} }, response, error)) return false;
 	try
 	{
-		if (!ParseAuthenticationChallenge(response, challenge, started) || !challenge.enforced ||
-			(!credentialId.empty() && (challenge.request.allowCredentials.size() != 1 ||
-			challenge.request.allowCredentials.front().id != credentialId)))
+		ParseAuthenticationChallenge(response, challenge);
+		if (!challenge.enforced ||
+			challenge.request.allowCredentials.size() != 1 || challenge.request.allowCredentials.front() != credentialId)
 			throw std::runtime_error("invalid selected credential");
 		return true;
 	}
@@ -295,11 +274,50 @@ bool localfido::BrokerClient::FinishAuthentication(const std::string& sessionId,
 	return Call({ {"op", "finish_auth"}, {"sessionId", sessionId}, {"assertion", AssertionToJson(assertion)} }, response, error);
 }
 
-void localfido::BrokerClient::CancelSession(const std::string& sessionId)
+void localfido::BrokerClient::CancelSession(const std::string& sessionId) noexcept
 {
-	json response;
-	std::wstring error;
-	Call({ {"op", "cancel_session"}, {"sessionId", sessionId} }, response, error);
+	if (sessionId.empty()) return;
+	try
+	{
+		json response;
+		std::wstring error;
+		Call({ {"op", "cancel_session"}, {"sessionId", sessionId} }, response, error, 150);
+	}
+	catch (...) {}
+}
+
+bool localfido::BrokerClient::Manage(json request, const std::wstring& password, json& response, std::wstring& error)
+{
+	if (RegistryReader::PolicyEnabled(L"RequireKeyForManagement"))
+	{
+		json proof;
+		if (!Call({ {"op", "begin_management"}, {"change", request} }, proof, error)) return false;
+		AuthenticationChallenge challenge;
+		try
+		{
+			ParseAuthenticationChallenge(proof, challenge);
+			if (challenge.enforced)
+			{
+				FIDOSignResponse assertion;
+				if (!verifyManagement || !verifyManagement(challenge, assertion, error))
+				{
+					CancelSession(challenge.sessionId);
+					if (error.empty()) error = L"Verify an existing security key to make this change.";
+					return false;
+				}
+				request["proofId"] = challenge.sessionId;
+				request["proof"] = AssertionToJson(assertion);
+			}
+		}
+		catch (...)
+		{
+			CancelSession(challenge.sessionId);
+			error = L"Could not confirm this change. Try again.";
+			return false;
+		}
+	}
+	request["password"] = Convert::ToString(password);
+	return Call(std::move(request), response, error);
 }
 
 bool localfido::BrokerClient::PrepareApproval(ManagementApproval& approval, const std::wstring& password, std::wstring& error)
@@ -324,10 +342,9 @@ bool localfido::BrokerClient::PrepareApproval(ManagementApproval& approval, cons
 		request["allowFilterConflict"] = approval.allowFilterConflict;
 	}
 	else { error = L"Unsupported approval request."; return false; }
-	if (approval.action != "test") request["password"] = Convert::ToString(password);
 	json response;
-	const bool ok = Call(request, response, error);
-	ClearJsonSecret(request, "password");
+	const bool ok = approval.action == "test" ? Call(std::move(request), response, error) :
+		Manage(std::move(request), password, response, error);
 	if (!ok) return false;
 	if (!response.contains("approvalId") || !response.at("approvalId").is_string() ||
 		Convert::Base64URLDecode(response.at("approvalId").get<std::string>()).size() != 24)
@@ -362,16 +379,19 @@ bool localfido::BrokerClient::Approve(const ManagementApproval& approval, std::w
 	RegistrationChallenge* registration, AuthenticationChallenge* test)
 {
 	json response;
-	const auto started = GetTickCount64();
 	if (!Call({ {"op", "approve"}, {"approvalId", approval.id}, {"action", approval.action},
 		{"credentialCount", approval.credentialCount}, {"allowFilterConflict", approval.allowFilterConflict} },
 		response, error)) return false;
 	try
 	{
-		if (registration) return ParseRegistrationChallenge(response.at("registration"), *registration, started);
-		if (test && (!ParseAuthenticationChallenge(response, *test, started) || !test->enforced ||
-			test->request.allowCredentials.size() != 1 || test->request.allowCredentials.front().id != approval.credentialId))
-			throw std::runtime_error("invalid selected credential");
+		if (registration) ParseRegistrationChallenge(response.at("registration"), *registration);
+		if (test)
+		{
+			ParseAuthenticationChallenge(response, *test);
+			if (!test->enforced || test->request.allowCredentials.size() != 1 ||
+				test->request.allowCredentials.front() != approval.credentialId)
+				throw std::runtime_error("invalid selected credential");
+		}
 		return true;
 	}
 	catch (...) { error = L"The Broker returned an invalid approved challenge."; return false; }
@@ -390,16 +410,13 @@ bool localfido::BrokerClient::BeginRegistration(
 		{"op", "begin_registration"},
 		{"sid", Convert::ToString(sid)},
 		{"username", Convert::ToString(username)},
-		{"password", Convert::ToString(password)},
 		{"label", label}
 	};
-	const auto started = GetTickCount64();
-	const bool ok = Call(request, response, error);
-	ClearJsonSecret(request, "password");
-	if (!ok) return false;
+	if (!Manage(std::move(request), password, response, error)) return false;
 	try
 	{
-		return ParseRegistrationChallenge(response.at("registration"), registration, started);
+		ParseRegistrationChallenge(response.at("registration"), registration);
+		return true;
 	}
 	catch (...) { error = L"Broker returned an invalid registration challenge."; return false; }
 }
@@ -412,38 +429,10 @@ bool localfido::BrokerClient::CommitRegistration(
 	std::wstring& error)
 {
 	json response;
-	if (!Call({
+	return Call({
 		{"op", "commit_registration"}, {"sessionId", sessionId}, {"label", label},
 		{"attestationObject", attestationObject}, {"clientDataJson", clientDataJson}
-	}, response, error)) return false;
-	return true;
-}
-
-bool localfido::BrokerClient::BeginRemoval(
-	const std::wstring& sid,
-	const std::wstring& username,
-	const std::wstring& password,
-	const std::string& credentialId,
-	AuthenticationChallenge& authorization,
-	std::wstring& error)
-{
-	json response;
-	json request = {
-		{"op", "begin_remove"}, {"sid", Convert::ToString(sid)}, {"username", Convert::ToString(username)},
-		{"password", Convert::ToString(password)}, {"credentialId", credentialId}
-	};
-	const auto started = GetTickCount64();
-	const bool ok = Call(request, response, error);
-	ClearJsonSecret(request, "password");
-	if (!ok) return false;
-	try { return ParseAuthenticationChallenge(response.at("authorization"), authorization, started) && authorization.enforced; }
-	catch (...) { error = L"Broker returned an invalid removal authorization challenge."; return false; }
-}
-
-bool localfido::BrokerClient::FinishRemoval(const std::string& sessionId, const FIDOSignResponse& authorization, std::wstring& error)
-{
-	json response;
-	return Call({ {"op", "finish_remove"}, {"sessionId", sessionId}, {"assertion", AssertionToJson(authorization)} }, response, error);
+	}, response, error);
 }
 
 bool localfido::BrokerClient::RemoveCredentialWithPassword(
@@ -456,11 +445,9 @@ bool localfido::BrokerClient::RemoveCredentialWithPassword(
 	json response;
 	json request = {
 		{"op", "remove_with_password"}, {"sid", Convert::ToString(sid)}, {"username", Convert::ToString(username)},
-		{"password", Convert::ToString(password)}, {"credentialId", credentialId}
+		{"credentialId", credentialId}
 	};
-	const bool ok = Call(request, response, error);
-	ClearJsonSecret(request, "password");
-	return ok;
+	return Manage(std::move(request), password, response, error);
 }
 
 bool localfido::BrokerClient::SetEnforcement(
@@ -474,9 +461,7 @@ bool localfido::BrokerClient::SetEnforcement(
 	json response;
 	json request = {
 		{"op", "set_enforcement"}, {"sid", Convert::ToString(sid)}, {"username", Convert::ToString(username)},
-		{"password", Convert::ToString(password)}, {"enabled", enabled}, {"allowFilterConflict", allowFilterConflict}
+		{"enabled", enabled}, {"allowFilterConflict", allowFilterConflict}
 	};
-	const bool ok = Call(request, response, error);
-	ClearJsonSecret(request, "password");
-	return ok;
+	return Manage(std::move(request), password, response, error);
 }

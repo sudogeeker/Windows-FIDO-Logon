@@ -233,9 +233,9 @@ namespace
 			return Convert::Base64URLEncode(bytes);
 		}
 
-		FIDOSignResponse Assertion(unsigned char flags = 0x05, uint32_t count = 1) const
+		FIDOSignResponse Assertion(unsigned char flags = 0x05, uint32_t count = 1, std::string client = {}) const
 		{
-			const std::string client = ClientData("webauthn.get", assertionChallenge, origin);
+			if (client.empty()) client = ClientData("webauthn.get", assertionChallenge, origin);
 			std::vector<unsigned char> clientBytes(client.begin(), client.end());
 			auto authData = AuthenticatorHeader(rpId, flags, count);
 			auto signedData = authData;

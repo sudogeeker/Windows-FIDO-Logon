@@ -5,8 +5,10 @@
 #include "RegistryReader.h"
 
 #include <Windows.h>
+#include <Sddl.h>
+#include <algorithm>
 #include <cwchar>
-#include <utility>
+#include <new>
 #include <vector>
 
 namespace
@@ -18,75 +20,77 @@ namespace
 		HKEY* operator&() { return &value; }
 		operator HKEY() const { return value; }
 	};
-}
 
-RegistryReader::RegistryReader(const std::wstring& pathToKey) noexcept : path(pathToKey) {}
+	std::optional<bool> ReadSwitch(PCWSTR path, PCWSTR name, std::optional<bool> absent) noexcept
+	{
+		DWORD value = 0, size = sizeof(value), type = 0;
+		const LONG status = RegGetValueW(HKEY_LOCAL_MACHINE, path, name,
+			RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, &type, &value, &size);
+		if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return absent;
+		if (status != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(value) || value > 1) return std::nullopt;
+		return value == 1;
+	}
+}
 
 std::optional<bool> RegistryReader::FilterEnabled() noexcept
 {
-	DWORD value = 0;
-	DWORD size = sizeof(value);
-	const LONG status = RegGetValueW(HKEY_LOCAL_MACHINE, CONFIG_REGISTRY_PATH, L"enable_filter",
-		RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &value, &size);
-	if (status != ERROR_SUCCESS || size != sizeof(value) || value > 1) return std::nullopt;
-	return value == 1;
+	return ReadSwitch(CONFIG_REGISTRY_PATH, L"enable_filter", std::nullopt);
 }
 
-std::wstring RegistryReader::GetWString(std::wstring name) noexcept
+bool RegistryReader::EnforcementDisabled() noexcept
 {
-	ScopedHKEY key;
-	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
-		return L"";
-
-	DWORD type = 0;
-	DWORD size = 0;
-	LONG status = RegQueryValueExW(key, name.c_str(), nullptr, &type, nullptr, &size);
-	if (status != ERROR_SUCCESS || type != REG_SZ || size < sizeof(wchar_t)) return L"";
-
-	std::vector<wchar_t> value(size / sizeof(wchar_t) + 1, L'\0');
-	status = RegQueryValueExW(key, name.c_str(), nullptr, &type,
-		reinterpret_cast<BYTE*>(value.data()), &size);
-	if (status != ERROR_SUCCESS || type != REG_SZ) return L"";
-	value.back() = L'\0';
-	return value.data();
-}
-
-bool RegistryReader::GetBool(std::wstring name) noexcept
-{
-	ScopedHKEY key;
-	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
-		return false;
-	DWORD type = 0;
-	DWORD size = 0;
-	if (RegQueryValueExW(key, name.c_str(), nullptr, &type, nullptr, &size) != ERROR_SUCCESS)
-		return false;
-	if (type == REG_DWORD && size == sizeof(DWORD))
+	if (FilterEnabled() != false) return false;
+	try
 	{
-		DWORD value = 0;
-		return RegQueryValueExW(key, name.c_str(), nullptr, &type,
-			reinterpret_cast<BYTE*>(&value), &size) == ERROR_SUCCESS && value != 0;
+		const auto sids = EnforcedSids();
+		return sids && sids->empty();
 	}
-	return GetWString(std::move(name)) == L"1";
+	catch (const std::bad_alloc&) { return false; }
 }
 
-std::vector<std::wstring> RegistryReader::GetMultiSZ(const std::wstring& valueName) noexcept
+bool RegistryReader::PolicyEnabled(const wchar_t* name, bool defaultEnabled) noexcept
+{
+	return ReadSwitch(POLICY_REGISTRY_PATH, name, defaultEnabled).value_or(true);
+}
+
+bool RegistryReader::UseHostUsbForRdp() noexcept
+{
+	return ReadSwitch(POLICY_REGISTRY_PATH, L"UseHostUsbForRdp", false) == true;
+}
+
+std::optional<std::vector<std::wstring>> RegistryReader::EnforcedSids()
 {
 	ScopedHKEY key;
-	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
-		return {};
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, CONFIG_REGISTRY_PATH, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+		return std::nullopt;
 
 	DWORD type = 0;
 	DWORD size = 0;
-	LONG status = RegQueryValueExW(key, valueName.c_str(), nullptr, &type, nullptr, &size);
-	if (status != ERROR_SUCCESS || type != REG_MULTI_SZ || size < sizeof(wchar_t)) return {};
+	LONG status = RegQueryValueExW(key, ENFORCED_SIDS_REGISTRY_VALUE, nullptr, &type, nullptr, &size);
+	if (status != ERROR_SUCCESS || type != REG_MULTI_SZ || size < 2 * sizeof(wchar_t) ||
+		size > 512 * 1024 || size % sizeof(wchar_t)) return std::nullopt;
 
-	std::vector<wchar_t> buffer(size / sizeof(wchar_t) + 2, L'\0');
-	status = RegQueryValueExW(key, valueName.c_str(), nullptr, &type,
+	std::vector<wchar_t> buffer(size / sizeof(wchar_t));
+	status = RegQueryValueExW(key, ENFORCED_SIDS_REGISTRY_VALUE, nullptr, &type,
 		reinterpret_cast<BYTE*>(buffer.data()), &size);
-	if (status != ERROR_SUCCESS || type != REG_MULTI_SZ) return {};
+	if (status != ERROR_SUCCESS || type != REG_MULTI_SZ || size != buffer.size() * sizeof(wchar_t) ||
+		buffer.back() || buffer[buffer.size() - 2]) return std::nullopt;
 
 	std::vector<std::wstring> result;
-	for (const wchar_t* cursor = buffer.data(); *cursor; cursor += wcslen(cursor) + 1)
+	if (buffer.size() == 2) return result;
+	for (const wchar_t* cursor = buffer.data(); cursor < &buffer.back(); cursor += wcslen(cursor) + 1)
+	{
+		PSID parsed = nullptr;
+		if (!*cursor || wcslen(cursor) > 184 || !ConvertStringSidToSidW(cursor, &parsed)) return std::nullopt;
+		LocalFree(parsed);
 		result.emplace_back(cursor);
+	}
 	return result;
+}
+
+bool RegistryReader::AllowsPasswordOnly(const std::wstring& sid)
+{
+	const auto sids = EnforcedSids();
+	return sids && FilterEnabled() == !sids->empty() && std::none_of(sids->begin(), sids->end(),
+		[&](const auto& value) { return !_wcsicmp(value.c_str(), sid.c_str()); });
 }

@@ -147,6 +147,17 @@ namespace
 		Require(IsWindowEnabled(app.removeButton) && Operation(app).selectedItem == 1 &&
 			KeyDescription(app.status.credentials[0], 0) != KeyDescription(app.status.credentials[1], 1),
 			"same-label keys cannot be distinguished");
+		app.status.requireBackupKey = true;
+		SetBusy(app, false);
+		Require(!IsWindowEnabled(app.removeButton) && GetWindowTextLengthW(app.progress) > 0,
+			"backup policy allowed removing a required key");
+		app.status.enforced = false;
+		SetBusy(app, false);
+		Require(IsWindowEnabled(app.enableButton), "backup policy blocked two keys");
+		app.status.credentials.pop_back();
+		SetBusy(app, false);
+		Require(!IsWindowEnabled(app.enableButton) && GetWindowTextLengthW(app.progress) > 0,
+			"backup policy allowed single-key enforcement");
 		ClearStatus(app);
 		Require(!app.statusLoaded && app.status.credentials.empty() && SendMessageW(app.list, LB_GETCOUNT, 0, 0) == 0 &&
 			!IsWindowEnabled(app.addButton) && !IsWindowEnabled(app.disableButton) && IsWindowEnabled(app.refreshButton),

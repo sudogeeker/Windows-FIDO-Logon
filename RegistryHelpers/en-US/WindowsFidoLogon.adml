@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitionResources">
+  <displayName>Windows FIDO Logon</displayName>
+  <description>Local account sign-in and management policy</description>
+  <resources>
+    <stringTable>
+      <string id="Product">Windows FIDO Logon</string>
+      <string id="Wfl110">Windows FIDO Logon 1.1.0 or later (x64)</string>
+      <string id="ProtectRdp">Protect Remote Desktop interactive sign-in and unlock</string>
+      <string id="ProtectRdpHelp">Enabled or not configured: when MFA is active, require a registered key for protected accounts at remote Windows sign-in and unlock on the host. Disabled: leave these prompts to Windows. This does not protect network admission or reconnects that skip sign-in. Keep NLA enabled. Test the client, key and secure desktop before rollout.</string>
+      <string id="UseHostUsbForRdp">Use a host-accessible USB key for remote LogonUI</string>
+      <string id="UseHostUsbForRdpHelp">When remote protection is enabled, select direct USB HID on the host instead of Windows WebAuthn. Only enable if the intended user exclusively controls the host-accessible device. Disabled or not configured: use Windows WebAuthn without fallback.</string>
+      <string id="ProtectCredUI">Protect Windows credential prompts</string>
+      <string id="ProtectCredUIHelp">Enabled or not configured: when MFA is active, require a registered key for protected local accounts in supported Windows credential prompts, including UAC when it asks for credentials. Disabled: leave these prompts to Windows. Generic prompts, yes/no consent and direct authentication are outside this policy. Test the secure desktop and each elevation scenario before rollout.</string>
+      <string id="RequireKeyForManagement">Verify an existing key before management changes</string>
+      <string id="RequireKeyForManagementHelp">Require a one-use Windows WebAuthn assertion in addition to the account password for enrollment, removal and MFA policy changes when a key already exists. Test backup keys first. Disabled or not configured: use normal password and elevation checks.</string>
+      <string id="RequireBackupKey">Require two registered credentials for enforcement</string>
+      <string id="RequireBackupKeyHelp">Block enabling MFA with fewer than two credentials and prevent removal below that threshold while enforced. Test two separate devices; counting credentials cannot establish physical independence. Disabled or not configured: one credential is required.</string>
+    </stringTable>
+    <presentationTable />
+  </resources>
+</policyDefinitionResources>
