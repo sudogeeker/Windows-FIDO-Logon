@@ -1,6 +1,7 @@
 #include "BrokerService.h"
 #include "BrokerPipeIo.h"
 #include "FidoTestData.h"
+#include "IsolatedRegistry.h"
 #include "LocalAccount.h"
 #include "LocalFidoTypes.h"
 #include "RegistryReader.h"
@@ -143,18 +144,12 @@ namespace
 			{"assertion", { {"clientData", response.clientdata}, {"assertions", json::array({ assertion })} }} };
 	}
 
-	void SetPolicy(HKEY root, PCWSTR name, DWORD enabled)
+	void CheckManagement(TestBroker& broker, Fixture& fixture, const json& owner, const IsolatedRegistry& registry)
 	{
-		HKEY key = nullptr;
-		Require(root && root != HKEY_LOCAL_MACHINE && RegCreateKeyExW(root, POLICY_REGISTRY_PATH, 0, nullptr,
-			REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS, "create isolated policy");
-		const auto status = RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&enabled), sizeof(enabled));
-		RegCloseKey(key);
-		Require(status == ERROR_SUCCESS, "write isolated policy");
-	}
-
-	void CheckManagement(TestBroker& broker, Fixture& fixture, const json& owner, HKEY root)
-	{
+		auto setPolicy = [&](PCWSTR name, DWORD enabled)
+		{
+			registry.Set(POLICY_REGISTRY_PATH, name, REG_DWORD, &enabled, sizeof(enabled));
+		};
 		auto change = owner;
 		change["op"] = "begin_registration";
 		change["label"] = "Another key";
@@ -167,7 +162,7 @@ namespace
 			submit["proofId"] = challenge.at("sessionId");
 			submit["proof"] = FinishRequest(fixture, challenge).at("assertion");
 		};
-		SetPolicy(root, L"RequireKeyForManagement", 1);
+		setPolicy(L"RequireKeyForManagement", 1);
 		Require(!broker.Call(submit).at("ok"), "management accepted a password alone");
 		start();
 		auto substitute = submit;
@@ -186,16 +181,16 @@ namespace
 		const auto valid = broker.Call(submit);
 		Require(valid.at("ok") && !broker.Call(submit).at("ok"), "valid management proof failed or was reusable");
 		broker.Call({ {"op", "cancel_session"}, {"sessionId", valid.at("registration").at("sessionId")} });
-		SetPolicy(root, L"RequireKeyForManagement", 0);
-		SetPolicy(root, L"RequireBackupKey", 1);
+		setPolicy(L"RequireKeyForManagement", 0);
+		setPolicy(L"RequireBackupKey", 1);
 		auto enable = owner;
 		enable["op"] = "prepare_policy";
 		enable["enabled"] = true;
 		Require(!broker.Call(enable).at("ok"), "single key accepted under backup policy");
-		SetPolicy(root, L"RequireBackupKey", 0);
+		setPolicy(L"RequireBackupKey", 0);
 	}
 
-	void CheckLifecycle(const std::filesystem::path& primary, const std::wstring& id, HKEY root)
+	void CheckLifecycle(const std::filesystem::path& primary, const std::wstring& id, const IsolatedRegistry& registry)
 	{
 		std::wstring username, sid, computer;
 		Require(localfido::GetCurrentProcessUser(username, sid) && localfido::ResolveLocalSid(sid, username, computer),
@@ -264,7 +259,7 @@ namespace
 			const auto enrolled = broker.Call(status);
 			Require(enrolled.at("found") && !enrolled.at("enforced") && enrolled.at("credentials").at(0).at("credentialId") == credentialId,
 				"enrolled credential not found");
-			CheckManagement(broker, fixture, owner, root);
+			CheckManagement(broker, fixture, owner, registry);
 			policy(broker, true);
 			const auto challenge = broker.Call({ {"op", "begin_auth"}, {"sid", target} });
 			Require(broker.Call(FinishRequest(fixture, challenge, 1)).at("ok").get<bool>(), "counter update failed");
@@ -490,30 +485,18 @@ namespace
 	void CheckPolicyAndVault()
 	{
 		const std::wstring id = L"WflPolicyTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
-		const std::wstring keyPath = L"Software\\" + id;
 		const auto directory = std::filesystem::temp_directory_path() / id;
 		Require(std::filesystem::create_directory(directory), "could not create test directory");
 		testDirectory = directory;
-		HKEY root = nullptr, policy = nullptr;
 		struct Cleanup
 		{
 			const std::filesystem::path& directory;
-			const std::wstring& keyPath;
-			HKEY& root;
-			HKEY& policy;
 			~Cleanup()
 			{
-				if (policy) RegCloseKey(policy);
-				if (root)
-				{
-					RegOverridePredefKey(HKEY_LOCAL_MACHINE, nullptr);
-					RegCloseKey(root);
-					RegDeleteTreeW(HKEY_CURRENT_USER, keyPath.c_str());
-				}
 				std::error_code ignored;
 				std::filesystem::remove_all(directory, ignored);
 			}
-		} cleanup{ directory, keyPath, root, policy };
+		} cleanup{ directory };
 		const auto primary = directory / L"credentials.dat";
 		const auto backup = directory / L"credentials.dat.bak";
 		const std::string machineId(32, '1');
@@ -526,6 +509,12 @@ namespace
 		localfido::Vault loaded;
 		Require(store.Load(loaded) && loaded.machineId == machineId, "valid primary rejected");
 		Require(loaded.revision == 0, "legacy vault revision missing");
+		IsolatedRegistry registry;
+		constexpr auto provider = L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\Microsoft Enhanced Cryptographic Provider v1.0";
+		for (const auto name : { L"Image Path", L"Type", L"Signature", L"SigInFile" })
+			registry.CopyMachineValue(provider, name);
+		registry.CopyMachineValue(L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type 001", L"Name");
+		registry.Redirect();
 		auto updated = emptyVault;
 		updated["revision"] = 1;
 		WriteVault(primary, updated);
@@ -535,31 +524,14 @@ namespace
 		WriteVault(primary, updated);
 		Require(!store.Load(loaded), "invalid vault revision accepted");
 		WriteVault(primary, emptyVault);
-		Require(RegCreateKeyExW(HKEY_CURRENT_USER, keyPath.c_str(), 0, nullptr, REG_OPTION_VOLATILE,
-			KEY_ALL_ACCESS, nullptr, &root, nullptr) == ERROR_SUCCESS, "could not create isolated registry");
-		for (const auto metadata : {
-			L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\Microsoft Enhanced Cryptographic Provider v1.0",
-			L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type 001",
-			L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName" })
-		{
-			HKEY isolated = nullptr;
-			Require(RegCreateKeyExW(root, metadata, 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS,
-				nullptr, &isolated, nullptr) == ERROR_SUCCESS, "could not prepare isolated platform metadata");
-			const auto copied = RegCopyTreeW(HKEY_LOCAL_MACHINE, metadata, isolated);
-			RegCloseKey(isolated);
-			Require(copied == ERROR_SUCCESS || copied == ERROR_FILE_NOT_FOUND, "unable to preserve platform metadata");
-		}
-		Require(RegOverridePredefKey(HKEY_LOCAL_MACHINE, root) == ERROR_SUCCESS, "could not redirect HKLM");
 		Require(!RegistryReader::FilterEnabled().has_value(), "missing policy key classified as disabled");
 		Require(localfido::SignInPolicy::Read().useFido, "missing policy enabled native fallback");
-		Require(RegCreateKeyExW(root, CONFIG_REGISTRY_PATH, 0, nullptr, REG_OPTION_VOLATILE,
-			KEY_ALL_ACCESS, nullptr, &policy, nullptr) == ERROR_SUCCESS, "could not create test policy");
+		registry.CreateKey(CONFIG_REGISTRY_PATH);
 		Require(!RegistryReader::FilterEnabled().has_value(), "missing policy value classified as disabled");
 		Require(store.ValidateMaintenance() != ERROR_SUCCESS, "missing policy allowed maintenance");
 		auto setPolicy = [&](DWORD type, DWORD value, DWORD size = sizeof(DWORD))
 		{
-			Require(RegSetValueExW(policy, L"enable_filter", 0, type, reinterpret_cast<const BYTE*>(&value), size)
-				== ERROR_SUCCESS, "could not set test policy");
+			registry.Set(CONFIG_REGISTRY_PATH, L"enable_filter", type, &value, size);
 		};
 		setPolicy(REG_SZ, L'0');
 		Require(!RegistryReader::FilterEnabled().has_value(), "string accepted as enforcement policy");
@@ -575,8 +547,7 @@ namespace
 		Require(!RegistryReader::AllowsPasswordOnly(L"S-1-5-18"), "missing SID policy allowed password only");
 		auto setSids = [&](const wchar_t* value, DWORD bytes)
 		{
-			Require(RegSetValueExW(policy, ENFORCED_SIDS_REGISTRY_VALUE, 0, REG_MULTI_SZ,
-				reinterpret_cast<const BYTE*>(value), bytes) == ERROR_SUCCESS, "could not set test SID policy");
+			registry.Set(CONFIG_REGISTRY_PATH, ENFORCED_SIDS_REGISTRY_VALUE, REG_MULTI_SZ, value, bytes);
 		};
 		setSids(L"S-1-5-18\0", sizeof(L"S-1-5-18\0"));
 		Require(localfido::SignInPolicy::Read().useFido, "contradictory policy enabled native fallback");
@@ -600,7 +571,7 @@ namespace
 		std::filesystem::rename(primary, backup);
 		Require(store.ValidateMaintenance() != ERROR_SUCCESS, "maintenance accepted a missing primary");
 		std::filesystem::rename(backup, primary);
-		CheckLifecycle(primary, id, root);
+		CheckLifecycle(primary, id, registry);
 		std::filesystem::remove(backup);
 		WriteVault(primary, emptyVault);
 		CheckBroker(primary, id, emptyVault);

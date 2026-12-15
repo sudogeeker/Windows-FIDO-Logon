@@ -24,8 +24,7 @@ $vcpkg = Join-Path $vcpkgRoot 'vcpkg.exe'
 $installedRoot = Join-Path $root 'vcpkg_installed'
 if (-not $SkipDependencies) {
     if (-not (Test-Path -LiteralPath $vcpkg)) { throw "vcpkg.exe was not found at $vcpkg" }
-    $overlayPorts = Join-Path $root 'vcpkg-overlays'
-    & $vcpkg install --triplet x64-windows-static "--x-manifest-root=$root" "--x-install-root=$installedRoot" "--overlay-ports=$overlayPorts"
+    & $vcpkg install --triplet x64-windows-static "--x-manifest-root=$root" "--x-install-root=$installedRoot"
     if ($LASTEXITCODE -ne 0) { throw 'vcpkg dependency restore failed.' }
 }
 
@@ -73,9 +72,12 @@ New-Item -ItemType Directory -Force -Path $results | Out-Null
 foreach ($project in $projects) {
     $name = [IO.Path]::GetFileNameWithoutExtension($project)
     $log = Join-Path $results "$name.build.log"
-    & $msbuild (Join-Path $root $project) @common "/flp:logfile=$log;errorsonly;encoding=UTF-8"
+    & $msbuild (Join-Path $root $project) @common "/flp:logfile=$log;verbosity=minimal;encoding=UTF-8"
     if ($LASTEXITCODE -ne 0) {
-        $reason = if (Test-Path -LiteralPath $log) { (Get-Content -LiteralPath $log -First 5) -join "`n" }
+        $reason = if (Test-Path -LiteralPath $log) {
+            $errors = Select-String -LiteralPath $log -Pattern '\berror\b' | Select-Object -First 5 -ExpandProperty Line
+            if ($errors) { $errors -join "`n" } else { (Get-Content -LiteralPath $log -Tail 5) -join "`n" }
+        }
         throw "Build failed: $project`n$reason`nCompiler log: $log"
     }
 }

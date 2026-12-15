@@ -87,6 +87,14 @@ foreach ($required in @('O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FR;;;BA)', 'OWNER_SE
 }
 
 $workflow = Get-Content -LiteralPath (Join-Path $root '.github\workflows\build-release.yml') -Raw
+$manifest = Get-Content -LiteralPath (Join-Path $root 'vcpkg.json') -Raw | ConvertFrom-Json
+$registry = Get-Content -LiteralPath (Join-Path $root 'vcpkg-configuration.json') -Raw | ConvertFrom-Json
+$checkout = [regex]::Match($workflow, '(?m)^\s*VCPKG_COMMIT:\s*([0-9a-f]{40})\s*$')
+if (-not $checkout.Success -or $checkout.Groups[1].Value -ne $manifest.'builtin-baseline' -or
+    $registry.PSObject.Properties['default-registry']) {
+    throw 'Use one builtin vcpkg baseline matching the pinned CI checkout.'
+}
+if ($registry.'overlay-ports' -notcontains './vcpkg-overlays') { throw 'The pinned vcpkg overlays must be enabled.' }
 $actionUses = [regex]::Matches($workflow, '(?m)^\s*uses:\s*[^@\s]+@([^\s#]+)')
 if ($actionUses.Count -eq 0) { throw 'No GitHub Actions dependencies were found' }
 foreach ($use in $actionUses) {

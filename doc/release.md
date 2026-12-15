@@ -10,6 +10,8 @@ Install Visual Studio 2022 with the v143 x64 C++ toolset and a Windows 10/11 SDK
 
 `build.ps1` is the canonical build entry point used by CI. It restores `x64-windows-static` dependencies from the locked vcpkg baseline and hash-pinned libfido2 1.17.0 overlay, builds the runtime and test projects, runs tests, checks binary imports and mitigations, compiles/audits the MSI, and creates `dist\WindowsFidoLogon-<version>-x64.msi` with a SHA-256 sidecar. CI bootstraps vcpkg itself from the same pinned commit instead of relying on the moving hosted-runner checkout.
 
+When updating the vcpkg baseline, update `VCPKG_COMMIT` in the workflow to match. The libcbor overlay keeps the pinned 0.13.0 source and hash but drops the unused `CMAKE_POLICY_DEFAULT_CMP0054` option. Remove the overlay when the upstream port no longer needs this fix.
+
 ## Installer identity and upgrades
 
 The MSI product family uses the permanent UpgradeCode `842EA4D9-6E63-4D18-9217-A4DBD1ED8728`. Do not change it or existing component GUIDs for routine releases. ProductCode and PackageCode are generated for each build. `AllowSameVersionUpgrades="yes"` detects equal-version products, but does not guarantee replacement of equal-version files. Keep `VERSION_REVISION` at zero and increment the three-part version for every release. For 1.1.0 the four runtime files must report `1.1.0.0`.

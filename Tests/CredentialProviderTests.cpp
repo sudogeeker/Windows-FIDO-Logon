@@ -3,6 +3,7 @@
 #define WIN32_NO_STATUS
 #include "core/CProvider.h"
 #include "CredentialProviderFilters.h"
+#include "IsolatedRegistry.h"
 #include "Localization.h"
 #include "guid.h"
 #include "RegistryReader.h"
@@ -347,7 +348,7 @@ namespace
 	struct TestPolicy
 	{
 		std::optional<DWORD> rdp, credUi;
-		std::optional<DWORD> filter = 1;
+		std::optional<DWORD> filter = 1UL;
 		DWORD type = REG_DWORD, bytes = sizeof(DWORD);
 		std::wstring enforcedSid = L"S-1-5-18";
 	};
@@ -355,45 +356,15 @@ namespace
 	template<typename Test>
 	HRESULT WithPolicy(const TestPolicy& policy, Test test)
 	{
-		const auto path = L"Software\\WindowsFidoUi-" + std::to_wstring(GetCurrentProcessId());
-		HKEY root = nullptr;
-		Check(RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, REG_OPTION_VOLATILE,
-			KEY_ALL_ACCESS, nullptr, &root, nullptr) == ERROR_SUCCESS, "create test policy hive");
-		struct Restore
-		{
-			HKEY root;
-			const std::wstring& path;
-			~Restore()
-			{
-				RegOverridePredefKey(HKEY_LOCAL_MACHINE, nullptr);
-				RegCloseKey(root);
-				RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str());
-			}
-		} restore{ root, path };
-		auto write = [&](PCWSTR subkey, PCWSTR name, DWORD type, const void* data, DWORD bytes)
-		{
-			HKEY key = nullptr;
-			Check(RegCreateKeyExW(root, subkey, 0, nullptr, REG_OPTION_VOLATILE,
-				KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS, "create test policy");
-			const auto status = RegSetValueExW(key, name, 0, type, static_cast<const BYTE*>(data), bytes);
-			RegCloseKey(key);
-			Check(status == ERROR_SUCCESS, "write test policy");
-		};
-		if (policy.rdp) write(POLICY_REGISTRY_PATH, L"ProtectRdp", policy.type, &*policy.rdp, policy.bytes);
-		if (policy.credUi) write(POLICY_REGISTRY_PATH, L"ProtectCredUI", policy.type, &*policy.credUi, policy.bytes);
-		if (policy.filter) write(CONFIG_REGISTRY_PATH, L"enable_filter", REG_DWORD, &*policy.filter, sizeof(DWORD));
-		std::wstring sids = policy.filter == 0 ? L"" : policy.enforcedSid;
+		IsolatedRegistry registry;
+		if (policy.rdp) registry.Set(POLICY_REGISTRY_PATH, L"ProtectRdp", policy.type, &*policy.rdp, policy.bytes);
+		if (policy.credUi) registry.Set(POLICY_REGISTRY_PATH, L"ProtectCredUI", policy.type, &*policy.credUi, policy.bytes);
+		if (policy.filter) registry.Set(CONFIG_REGISTRY_PATH, L"enable_filter", REG_DWORD, &*policy.filter, sizeof(DWORD));
+		std::wstring sids = policy.filter == 0UL ? L"" : policy.enforcedSid;
 		sids.push_back(L'\0');
-		write(CONFIG_REGISTRY_PATH, ENFORCED_SIDS_REGISTRY_VALUE, REG_MULTI_SZ, sids.c_str(),
+		registry.Set(CONFIG_REGISTRY_PATH, ENFORCED_SIDS_REGISTRY_VALUE, REG_MULTI_SZ, sids.c_str(),
 			static_cast<DWORD>((sids.size() + 1) * sizeof(wchar_t)));
-		constexpr auto computer = L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName";
-		HKEY metadata = nullptr;
-		Check(RegCreateKeyExW(root, computer, 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &metadata, nullptr)
-			== ERROR_SUCCESS, "prepare computer name");
-		const auto copied = RegCopyTreeW(HKEY_LOCAL_MACHINE, computer, metadata);
-		RegCloseKey(metadata);
-		Check(copied == ERROR_SUCCESS || copied == ERROR_FILE_NOT_FOUND, "copy computer name");
-		Check(RegOverridePredefKey(HKEY_LOCAL_MACHINE, root) == ERROR_SUCCESS, "redirect CredUI policy");
+		registry.Redirect();
 		return test();
 	}
 
@@ -668,16 +639,19 @@ void TestSignInScenarios(bool native)
 		ceremony.finish = failure.finish;
 		Check(SUCCEEDED(tile->SetStringValue(FID_PASSWORD, L"test-only")), "CredUI password entry failed");
 		Packed output;
+		const int challenges = failure.begin ? 1 : 0;
+		const int verifications = failure.begin && SUCCEEDED(failure.sign) ? 1 : 0;
 		Check(!Submit(tile.Get(), output) && ceremony.started == 1 && ceremony.sid == sid &&
-			ceremony.asserted == failure.begin && ceremony.verified == !failure.finish &&
-			ceremony.cancelled == failure.begin, "CredUI failed open or leaked a challenge");
+			ceremony.asserted == challenges && ceremony.verified == verifications &&
+			ceremony.cancelled == challenges, "CredUI failed open or leaked a challenge");
 		const auto remoteMessage = failure.message == UiTextId::WindowsKeyUnavailable || failure.message == UiTextId::WindowsPromptUnavailable ?
 			UiTextId::RemoteKeyUnavailable : failure.message;
 		const auto expected = localfido::RemoteSession() ? remoteMessage : failure.message;
 		Check(Text(tile.Get(), FID_SMALL_TEXT) == UiText(expected) && Text(tile.Get(), FID_PASSWORD).empty(),
 			"CredUI lost the failure reason or retained the password");
 		remote.SetStringValue(FID_PASSWORD, L"test-only");
-		Check(FAILED(remote.Connect(nullptr)) && ceremony.started == 2 && ceremony.cancelled == 2 * failure.begin,
+		Check(FAILED(remote.Connect(nullptr)) && ceremony.started == 2 && ceremony.asserted == 2 * challenges &&
+			ceremony.verified == 2 * verifications && ceremony.cancelled == 2 * challenges,
 			"remote verification failed open or leaked a challenge");
 		CheckNoSerialization(remoteTile);
 		Check(Text(remoteTile, FID_SMALL_TEXT) == UiText(remoteMessage) && Text(remoteTile, FID_PASSWORD).empty(),
