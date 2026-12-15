@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.3
+
+- Hide the PIN field while a local secure UAC prompt waits for the USB key. After the Broker verifies the touch and signature, ask Windows to continue automatically. Some hosts may still require a click on **Continue**, not a second PIN.
+- Fix “account changed during approval” when UAC advances a security key's signature counter while Manager is disabling MFA. Account, key and policy changes still invalidate pending approvals.
+- Add regression tests for delayed touch, cancellation, timeout, one-use submission, and MFA approval across counter updates.
+
 ## 1.1.2
 
 - Remove the blank row between the account name and password in Windows credential prompts, including UAC prompts that request credentials. The row expands for instructions and errors and collapses when cleared. Sign-in and unlock layouts are unchanged.
