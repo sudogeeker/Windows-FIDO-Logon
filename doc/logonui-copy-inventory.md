@@ -42,6 +42,7 @@
 | M23 | KeyVerificationCancelled | 已取消安全密钥验证。 | Security key verification was canceled. |
 | M24 | AccountNotAllowed | 请选择允许执行此操作的本地账户。 | Choose a local account allowed for this request. |
 | M25 | WindowsPromptUnavailable | Windows 无法在此处显示安全密钥验证提示。请联系管理员。 | Windows cannot show the security key prompt here. Contact your administrator. |
+| M26 | TouchAndContinue | 如果安全密钥闪烁，请触摸它。按 Enter 键继续。 | If your security key flashes, touch it. Press Enter to continue. |
 | L12 | ProviderLabel | 密码和安全密钥 | Password and security key |
 
 ## 显示与重试行为

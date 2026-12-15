@@ -23,6 +23,8 @@ The Filter controls provider selection, not LSA. It covers local logon/unlock, r
 
 **CredUI and UAC:** only Windows credential prompts for supported local Negotiate accounts are in scope. Generic prompts and yes/no UAC consent do not invoke this MFA ceremony. The Filter receives scenario and flags, not the requested package or user. An unsupported package or account may therefore be rejected rather than offered another provider. The Broker accepts an authentication request only from SYSTEM or the target SID. Cross-account prompts hosted under an ordinary user's token may fail; no additional privilege is granted for elevation. Test the actual client, host process, desktop and key before rollout.
 
+Local secure credential prompts require direct USB access by the prompt host. The provider does not open a nested WebAuthn dialog or change desktops. A protected remote secure credential prompt is denied without attempting redirection or host USB. `UseHostUsbForRdp` cannot override this restriction. Keep a tested local recovery path before requiring credentials for elevation.
+
 There is no emergency administrator, recovery code, or password-only fallback. Losing both keys for an enforced account requires offline WinRE repair or reinstall. Operational recovery procedures and signed rescue media must be prepared before rollout.
 
 ## Local audit events

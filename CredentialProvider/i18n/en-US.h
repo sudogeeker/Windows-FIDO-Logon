@@ -25,6 +25,7 @@ namespace i18n
 		L"No compatible USB security key was detected.",
 		L"Enter the security key PIN.",
 		L"Touch your security key.",
+		L"If your security key flashes, touch it. Press Enter to continue.",
 		L"Security key verification failed.",
 		L"Could not complete security key verification. Try again.",
 		L"Security key verification timed out. Try again.",

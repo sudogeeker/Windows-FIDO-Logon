@@ -280,6 +280,7 @@ int FIDODevice::Sign(const FIDOSignRequest& request, const std::string& origin, 
 	Ceremony ceremony{ shouldContinue, request.deadlineMs };
 	if (ceremony.Check() != FIDO_OK) return ceremony.stopped;
 	if (_path.empty() || request.allowCredentials.empty()) return FIDO_ERR_INVALID_ARGUMENT;
+	fido_init(FIDO_DISABLE_U2F_FALLBACK);
 	int status = FIDO_OK;
 	auto device = ceremony.Open(_path, status);
 	if (!device) return status;

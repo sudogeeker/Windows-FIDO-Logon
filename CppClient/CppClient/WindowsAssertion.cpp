@@ -8,6 +8,20 @@
 #include <memory>
 #include <type_traits>
 
+localfido::CredUiDesktop localfido::CurrentCredUiDesktop() noexcept
+{
+	const HDESK desktop = GetThreadDesktop(GetCurrentThreadId());
+	wchar_t name[64]{};
+	DWORD bytes = 0;
+	if (!desktop || !GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &bytes))
+		return CredUiDesktop::Unavailable;
+	if (!_wcsicmp(name, L"Winlogon")) return CredUiDesktop::Secure;
+	BOOL active = FALSE;
+	if (_wcsicmp(name, L"Default") || !GetUserObjectInformationW(desktop, UOI_IO, &active, sizeof(active), &bytes) || !active)
+		return CredUiDesktop::Unavailable;
+	return CredUiDesktop::Interactive;
+}
+
 HRESULT localfido::WindowsAssertion(HWND owner, const AuthenticationChallenge& challenge, FIDOSignResponse& response,
 	const std::function<bool()>& shouldContinue)
 {

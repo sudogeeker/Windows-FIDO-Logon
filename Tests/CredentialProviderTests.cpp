@@ -11,6 +11,7 @@
 #include "WindowsAssertion.h"
 
 #include <ntsecapi.h>
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -23,13 +24,24 @@ extern HRESULT CSample_CreateInstance(REFIID, void**);
 namespace
 {
 	using Microsoft::WRL::ComPtr;
+	struct TouchGate
+	{
+		std::atomic<bool> waiting{ false }, released{ false }, cancelled{ false };
+	};
+
 	struct Ceremony
 	{
 		bool begin = true, finish = true, enforced = true;
+		localfido::CredUiDesktop desktop = localfido::CredUiDesktop::Interactive;
 		HRESULT sign = S_OK;
 		int started = 0, asserted = 0, verified = 0, cancelled = 0;
 		std::wstring sid;
 		std::function<void()> duringPrompt;
+		size_t devices = 1;
+		bool hasPin = true;
+		int usbStatus = FIDO_OK, scans = 0, selections = 0, signedUsb = 0;
+		bool usbVerified = false;
+		std::shared_ptr<TouchGate> gate;
 	} ceremony;
 
 	HRESULT SetScenario(ICredentialProvider* provider, CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD flags = 0);
@@ -325,9 +337,10 @@ bool localfido::BrokerClient::BeginAuthentication(const std::wstring& sid, Authe
 	return ceremony.begin;
 }
 
-bool localfido::BrokerClient::FinishAuthentication(const std::string& sessionId, const FIDOSignResponse&, std::wstring&)
+bool localfido::BrokerClient::FinishAuthentication(const std::string& sessionId, const FIDOSignResponse& response, std::wstring&)
 {
 	++ceremony.verified;
+	ceremony.usbVerified = response.clientdata == "usb-test";
 	return sessionId == "test-session" && ceremony.finish;
 }
 
@@ -336,11 +349,52 @@ void localfido::BrokerClient::CancelSession(const std::string& sessionId) noexce
 	if (sessionId == "test-session") ++ceremony.cancelled;
 }
 
+localfido::CredUiDesktop localfido::CurrentCredUiDesktop() noexcept
+{
+	return ceremony.desktop;
+}
+
 HRESULT localfido::WindowsAssertion(HWND, const AuthenticationChallenge&, FIDOSignResponse&, const std::function<bool()>&)
 {
 	++ceremony.asserted;
 	if (ceremony.duringPrompt) ceremony.duringPrompt();
 	return ceremony.sign;
+}
+
+std::vector<FIDODevice> FIDODevice::GetDevices(const std::function<bool()>& keepGoing, uint64_t deadline)
+{
+	++ceremony.scans;
+	if (!keepGoing() || deadline <= GetTickCount64()) return {};
+	std::vector<FIDODevice> devices(ceremony.devices);
+	for (auto& device : devices) device._hasPin = ceremony.hasPin;
+	return devices;
+}
+
+int FIDODevice::SelectByTouch(const std::vector<FIDODevice>& devices, size_t& selected,
+	const std::function<bool()>& keepGoing, uint64_t deadline)
+{
+	++ceremony.selections;
+	if (!keepGoing() || deadline <= GetTickCount64() || devices.size() < 2) return FIDO_ERR_KEEPALIVE_CANCEL;
+	selected = devices.size() - 1;
+	return FIDO_OK;
+}
+
+int FIDODevice::Sign(const FIDOSignRequest& request, const std::string&, const std::string& pin,
+	FIDOSignResponse& response, const std::function<bool()>& keepGoing) const
+{
+	++ceremony.signedUsb;
+	if (!keepGoing() || request.deadlineMs <= GetTickCount64()) return FIDO_ERR_KEEPALIVE_CANCEL;
+	if (pin != (_hasPin ? "1234" : "")) return FIDO_ERR_PIN_INVALID;
+	response.clientdata = "usb-test";
+	if (const auto gate = ceremony.gate)
+	{
+		gate->waiting = true;
+		const auto limit = GetTickCount64() + 5000;
+		while (!gate->released && keepGoing() && GetTickCount64() < limit) Sleep(5);
+		gate->cancelled = !keepGoing();
+		return FIDO_OK;
+	}
+	return ceremony.usbStatus;
 }
 
 namespace
@@ -566,6 +620,154 @@ namespace
 			"serialization payload disagrees with callback status");
 		return finished;
 	}
+
+	bool SubmitUsb(ICredentialProviderCredential* tile, Packed& output)
+	{
+		const auto limit = GetTickCount64() + 5000;
+		do
+		{
+			if (Submit(tile, output)) return true;
+			if (Text(tile, FID_SMALL_TEXT) != UiText(UiTextId::TouchAndContinue)) return false;
+		} while (GetTickCount64() < limit);
+		throw std::runtime_error("USB operation did not finish");
+	}
+
+	void TestSecureCredUi(const std::wstring& username, const std::wstring& sid, bool native)
+	{
+		auto settings = std::make_shared<Configuration>();
+		settings->provider.scenario = CPUS_CREDUI;
+		CCredential unflagged(settings);
+		auto unflaggedTile = static_cast<IConnectableCredentialProviderCredential*>(&unflagged);
+		Check(SUCCEEDED(unflagged.Initialize(username.c_str(), sid.c_str())), "unflagged CredUI initialization");
+		Packed output;
+		for (const auto desktop : { localfido::CredUiDesktop::Secure, localfido::CredUiDesktop::Unavailable })
+		{
+			ceremony = {};
+			ceremony.desktop = desktop;
+			ceremony.devices = 0;
+			unflagged.SetStringValue(FID_PASSWORD, L"test-only");
+			const bool secure = desktop == localfido::CredUiDesktop::Secure;
+			Check(!SubmitUsb(unflaggedTile, output) && !ceremony.asserted && !ceremony.verified &&
+				ceremony.cancelled == 1 && ceremony.scans == (secure ? 1 : 0) &&
+				Text(unflaggedTile, FID_SMALL_TEXT) == UiText(secure ? UiTextId::NoSecurityKeyDetected : UiTextId::WindowsPromptUnavailable),
+				"unflagged secure or unknown desktop launched Windows UI or chose the wrong transport");
+		}
+		settings->provider.flags = CREDUIWIN_SECURE_PROMPT;
+		CCredential credential(settings);
+		auto tile = static_cast<IConnectableCredentialProviderCredential*>(&credential);
+		Check(SUCCEEDED(credential.Initialize(username.c_str(), sid.c_str())), "secure CredUI initialization");
+		auto enterPassword = [&] {
+			Check(SUCCEEDED(tile->SetStringValue(FID_PASSWORD, L"test-only")), "secure CredUI password entry");
+		};
+		auto requestPin = [&] {
+			enterPassword();
+			Check(!SubmitUsb(tile, output) && ceremony.scans == 1 && !ceremony.asserted && !ceremony.verified &&
+				Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::EnterPinAndTouch), "secure prompt skipped inline PIN");
+			CheckState(tile, FID_FIDO_PIN, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_FOCUSED);
+			Check(!Submit(tile, output) && !ceremony.signedUsb && ceremony.started == 1, "empty PIN resubmitted a key request");
+		};
+		auto checkFailure = [&](UiTextId reason) {
+			Check(!ceremony.asserted && ceremony.cancelled == 1 && Text(tile, FID_SMALL_TEXT) == UiText(reason) &&
+				Text(tile, FID_PASSWORD).empty() && Text(tile, FID_FIDO_PIN).empty(), "secure failure retained a secret or session");
+			CheckState(tile, FID_PASSWORD, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_FOCUSED);
+		};
+		ceremony = {};
+		ceremony.devices = 0;
+		enterPassword();
+		Check(!SubmitUsb(tile, output) && !ceremony.verified && !ceremony.signedUsb, "missing key accepted");
+		checkFailure(UiTextId::NoSecurityKeyDetected);
+		for (const int result : { FIDO_ERR_PIN_INVALID, FIDO_ERR_KEEPALIVE_CANCEL, FIDO_ERR_USER_ACTION_TIMEOUT, FIDO_OK })
+		{
+			ceremony = {};
+			ceremony.finish = false;
+			ceremony.usbStatus = result;
+			requestPin();
+			tile->SetStringValue(FID_FIDO_PIN, L"1234");
+			Check(!SubmitUsb(tile, output) && ceremony.signedUsb == 1 && ceremony.verified == (result == FIDO_OK ? 1 : 0),
+				"secure prompt bypassed device or Broker verification");
+			checkFailure(result == FIDO_ERR_PIN_INVALID ? UiTextId::KeyVerificationFailed :
+				result == FIDO_ERR_KEEPALIVE_CANCEL ? UiTextId::KeyVerificationCancelled :
+				result == FIDO_OK ? UiTextId::KeyVerificationIncomplete : UiTextId::KeyVerificationExpired);
+		}
+		ceremony = {};
+		ceremony.hasPin = false;
+		ceremony.finish = false;
+		enterPassword();
+		Check(!SubmitUsb(tile, output) && ceremony.usbVerified, "key with onboard verification skipped Broker");
+		checkFailure(UiTextId::KeyVerificationIncomplete);
+
+		ceremony = {};
+		const auto gate = ceremony.gate = std::make_shared<TouchGate>();
+		requestPin();
+		tile->SetStringValue(FID_FIDO_PIN, L"1234");
+		const auto started = GetTickCount64();
+		Check(!Submit(tile, output) && GetTickCount64() - started < 2000 &&
+			Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::TouchAndContinue) && Text(tile, FID_FIDO_PIN).empty(),
+			"secure prompt blocked on key touch or retained PIN");
+		while (!gate->waiting && GetTickCount64() - started < 3000) Sleep(5);
+		Check(gate->waiting && !Submit(tile, output) && ceremony.signedUsb == 1, "repeated submit started another assertion");
+		Check(SUCCEEDED(credential.Disconnect()), "disconnect while waiting for touch");
+		while (!gate->cancelled && GetTickCount64() - started < 4000) Sleep(5);
+		Check(gate->cancelled && ceremony.cancelled == 1 && Text(tile, FID_PASSWORD).empty() &&
+			!Submit(tile, output) && !ceremony.verified, "late USB success authorized a disconnected tile");
+
+		ceremony = {};
+		settings->isRemoteSession = settings->useHostUsb = true;
+		CCredential remote(settings);
+		Check(SUCCEEDED(remote.Initialize(username.c_str(), sid.c_str())), "remote secure CredUI initialization");
+		auto remoteTile = static_cast<IConnectableCredentialProviderCredential*>(&remote);
+		remote.SetStringValue(FID_PASSWORD, L"test-only");
+		Check(!Submit(remoteTile, output) && !ceremony.asserted && !ceremony.scans && !ceremony.verified &&
+			ceremony.cancelled == 1 && Text(remoteTile, FID_PASSWORD).empty() &&
+			Text(remoteTile, FID_SMALL_TEXT) == UiText(UiTextId::RemoteKeyUnavailable),
+			"remote secure CredUI opened a dialog or used host USB");
+		ceremony = {};
+		ceremony.enforced = false;
+		WithPolicy({}, [&] {
+			remote.SetStringValue(FID_PASSWORD, L"test-only");
+			Check(SUCCEEDED(remote.Connect(nullptr)) && !ceremony.scans && !ceremony.asserted && !ceremony.verified,
+				"secure desktop restrictions applied to an unenforced SID");
+			return remote.Disconnect();
+		});
+
+		ceremony = {};
+		ceremony.devices = 2;
+		ceremony.gate = std::make_shared<TouchGate>();
+		requestPin();
+		tile->SetStringValue(FID_FIDO_PIN, L"1234");
+		Check(!Submit(tile, output) && !ceremony.verified, "secure CredUI completed before touch");
+		CheckState(tile, FID_FIDO_PIN, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_READONLY);
+		ceremony.gate->released = true;
+		if (native)
+		{
+			Check(SubmitUsb(tile, output), "verified secure CredUI did not pack");
+			CheckNoSerialization(tile);
+		}
+		else
+		{
+			const auto limit = GetTickCount64() + 5000;
+			do
+			{
+				Check(SUCCEEDED(credential.Connect(nullptr)), "secure USB authentication failed");
+			} while (Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::TouchAndContinue) && GetTickCount64() < limit);
+			Check(Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::KeyVerified), "secure USB verification timed out");
+		}
+		Check(ceremony.selections == 1 && ceremony.signedUsb == 1 && ceremony.usbVerified && !ceremony.asserted &&
+			ceremony.verified == 1, "secure CredUI did not verify the selected USB key exactly once");
+		for (const auto scenario : { CPUS_LOGON, CPUS_UNLOCK_WORKSTATION })
+		{
+			ceremony = {};
+			auto console = std::make_shared<Configuration>();
+			console->provider.scenario = scenario;
+			CCredential local(console);
+			Check(SUCCEEDED(local.Initialize(username.c_str(), sid.c_str())), "console initialization");
+			local.SetStringValue(FID_PASSWORD, L"test-only");
+			Check(SUCCEEDED(local.Connect(nullptr)) && !ceremony.verified && !ceremony.signedUsb, "console skipped PIN");
+			local.SetStringValue(FID_FIDO_PIN, L"1234");
+			Check(SUCCEEDED(local.Connect(nullptr)) && !ceremony.asserted && ceremony.usbVerified && ceremony.verified == 1,
+				"console USB verification changed");
+		}
+	}
 }
 
 void TestSignInScenarios(bool native)
@@ -576,6 +778,7 @@ void TestSignInScenarios(bool native)
 	Check(SUCCEEDED(localfido::NegotiatePackage(package)), "Negotiate is unavailable");
 	CheckPackedIdentity(username, computer, package);
 	TestProviderDlls(username, computer, package);
+	TestSecureCredUi(username, sid, native);
 	ComPtr<ICredentialProvider> provider;
 	Check(SUCCEEDED(CSample_CreateInstance(IID_PPV_ARGS(&provider))), "create CredUI provider");
 	Check(SetScenario(provider.Get(), CPUS_CREDUI) == S_OK, "CredUI not enabled by default");

@@ -33,6 +33,7 @@ enum class UiTextId
 	NoSecurityKeyDetected,
 	EnterPinAndTouch,
 	TouchKey,
+	TouchAndContinue,
 	KeyVerificationFailed,
 	KeyVerificationIncomplete,
 	KeyVerificationExpired,

@@ -14,6 +14,8 @@ Administrators can copy `WindowsFidoLogon.admx` and `en-US\WindowsFidoLogon.adml
 
 **Disabled** (`0`) excludes only that policy. For the first two policies, deleting a value restores protection; unreadable or malformed values do not disable it. These policies do not change NLA or enable redirection. A generic prompt or yes/no UAC consent does not ask this provider for Windows credentials.
 
+Local secure-desktop UAC requires direct USB access and uses the original credential prompt for PIN entry. Protected remote secure-desktop credential prompts are denied. `UseHostUsbForRdp` applies only to remote interactive sign-in and unlock.
+
 Run `.\RegistryHelpers\Test-Deployment.ps1` in 64-bit PowerShell on a test host to inspect registration, published MFA state, policy, NLA and WebAuthn prerequisites without changing them. The check reports configuration errors; it cannot confirm that the secure desktop can reach a key. Test the exact client/host, privilege level and recovery path before enabling MFA. See the [Windows acceptance matrix](../doc/test-plan.md#remote-desktop-and-windows-credential-prompts).
 
 ## Registration reference

@@ -18,9 +18,79 @@
 
 #include <Windows.h>
 #include <fido.h>
+#include <atomic>
 #include <cwchar>
 #include <new>
 #include <utility>
+
+struct CCredential::UsbOperation
+{
+	std::shared_ptr<const localfido::AuthenticationChallenge> challenge;
+	std::optional<FIDODevice> device;
+	std::string pin;
+	FIDOSignResponse assertion;
+	bool needsPin = false;
+	int status = FIDO_ERR_INTERNAL;
+	std::atomic<bool> cancelled{ false };
+	HANDLE ready = nullptr;
+
+	~UsbOperation()
+	{
+		ClearSecret(pin);
+		if (ready) CloseHandle(ready);
+	}
+
+	int Run(const std::function<bool()>& keepGoing, const std::function<void()>& touch)
+	{
+		const auto& request = challenge->request;
+		if (!device)
+		{
+			auto devices = FIDODevice::GetDevices(keepGoing, request.deadlineMs);
+			if (!keepGoing()) return FIDO_ERR_KEEPALIVE_CANCEL;
+			if (devices.empty()) return FIDO_ERR_NOTFOUND;
+			size_t selected = 0;
+			if (devices.size() > 1)
+			{
+				if (touch) touch();
+				const int result = FIDODevice::SelectByTouch(devices, selected, keepGoing, request.deadlineMs);
+				if (result != FIDO_OK) return result;
+			}
+			device = std::move(devices[selected]);
+			if (device->HasPin())
+			{
+				needsPin = true;
+				return FIDO_OK;
+			}
+		}
+		if (touch) touch();
+		return device->Sign(request, challenge->origin, pin, assertion, keepGoing);
+	}
+
+	static void CALLBACK Worker(PTP_CALLBACK_INSTANCE, void* context) noexcept
+	{
+		std::unique_ptr<std::shared_ptr<UsbOperation>> owner(static_cast<std::shared_ptr<UsbOperation>*>(context));
+		auto& work = **owner;
+		try { work.status = work.Run([&work] { return !work.cancelled.load(); }, {}); }
+		catch (...) { work.status = FIDO_ERR_INTERNAL; }
+		ClearSecret(work.pin);
+		SetEvent(work.ready);
+	}
+
+	static bool Start(const std::shared_ptr<UsbOperation>& work)
+	{
+		work->ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!work->ready) return false;
+		auto context = new std::shared_ptr<UsbOperation>(work);
+		TP_CALLBACK_ENVIRON environment;
+		InitializeThreadpoolEnvironment(&environment);
+		SetThreadpoolCallbackLibrary(&environment, HINST_THISDLL);
+		SetThreadpoolCallbackRunsLong(&environment);
+		const BOOL queued = TrySubmitThreadpoolCallback(Worker, context, &environment);
+		DestroyThreadpoolEnvironment(&environment);
+		if (!queued) delete context;
+		return queued != FALSE;
+	}
+};
 
 CCredential::CCredential(std::shared_ptr<Configuration> configuration) : _configuration(std::make_unique<Configuration>())
 {
@@ -59,6 +129,7 @@ HRESULT CCredential::Advise(ICredentialProviderCredentialEvents* events)
 HRESULT CCredential::UnAdvise()
 {
 	if (_events) { _events->Release(); _events = nullptr; }
+	if (_configuration->provider.scenario == CPUS_CREDUI && (_challenge || _authorizedUntil)) FullReset();
 	return S_OK;
 }
 
@@ -227,6 +298,11 @@ void CCredential::ResetMfa()
 	_keyVerified = false;
 	_submitted = false;
 	_passwordChangeAuthorized = false;
+	if (_usb)
+	{
+		_usb->cancelled = true;
+		_usb.reset();
+	}
 	if (_challenge)
 	{
 		auto session = std::move(_challenge->sessionId);
@@ -293,6 +369,7 @@ HRESULT CCredential::Authenticate(IQueryContinueWithStatus* query)
 		return E_INVALIDARG;
 	}
 
+	if (_challenge && !_usb && !_selectedDevice) return E_UNEXPECTED;
 	if (!_challenge)
 	{
 		_keyVerified = false;
@@ -337,8 +414,21 @@ HRESULT CCredential::Authenticate(IQueryContinueWithStatus* query)
 		const auto pending = std::make_shared<localfido::AuthenticationChallenge>(std::move(challenge));
 		_challenge = pending;
 		if (cancelled() || pending != _challenge) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-		if (_configuration->provider.scenario == CPUS_CREDUI ||
-			(_configuration->isRemoteSession && !_configuration->useHostUsb))
+		bool windowsPrompt = _configuration->isRemoteSession && !_configuration->useHostUsb;
+		if (_configuration->provider.scenario == CPUS_CREDUI)
+		{
+			const auto desktop = (_configuration->provider.flags & CREDUIWIN_SECURE_PROMPT) ?
+				localfido::CredUiDesktop::Secure : localfido::CurrentCredUiDesktop();
+			windowsPrompt = desktop == localfido::CredUiDesktop::Interactive;
+			if (!windowsPrompt && (_configuration->isRemoteSession || desktop == localfido::CredUiDesktop::Unavailable))
+			{
+				FullReset();
+				SetStatus(UiText(_configuration->isRemoteSession ? UiTextId::RemoteKeyUnavailable :
+					UiTextId::WindowsPromptUnavailable), query);
+				return E_ACCESSDENIED;
+			}
+		}
+		if (windowsPrompt)
 		{
 			HWND owner = nullptr;
 			const HRESULT windowStatus = _events ? _events->OnCreatingWindow(&owner) : S_OK;
@@ -362,73 +452,111 @@ HRESULT CCredential::Authenticate(IQueryContinueWithStatus* query)
 			}
 			return VerifyAssertion(assertion, query);
 		}
-		auto devices = FIDODevice::GetDevices(keepGoing, _challenge->request.deadlineMs);
-		if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-		if (expired()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-		if (devices.empty())
+	}
+	return AuthenticateUsb(query);
+}
+
+HRESULT CCredential::AuthenticateUsb(IQueryContinueWithStatus* query)
+{
+	const bool credUi = _configuration->provider.scenario == CPUS_CREDUI;
+	auto work = _usb;
+	if (!work)
+	{
+		if (_selectedDevice && _configuration->credential.fidoPin.empty())
 		{
-			ResetMfa();
-			SetStatus(UiText(UiTextId::NoSecurityKeyDetected), query);
-			return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_AVAILABLE);
-		}
-		size_t selected = 0;
-		if (devices.size() > 1)
-		{
-			SetStatus(UiText(UiTextId::TouchKey), query);
-			const int selectionStatus = FIDODevice::SelectByTouch(devices, selected, keepGoing, _challenge->request.deadlineMs);
-			if (selectionStatus == FIDO_ERR_KEEPALIVE_CANCEL)
-			{
-				FullReset();
-				return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-			}
-			if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-			if (expired()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-			if (selectionStatus != FIDO_OK)
-			{
-				ResetMfa();
-				SetMode(Mode::USERNAME_PASSWORD);
-				SetStatus(UiText(UiTextId::KeyVerificationFailed), query);
-				return E_ACCESSDENIED;
-			}
-		}
-		_selectedDevice = std::move(devices[selected]);
-		if (_selectedDevice->HasPin())
-		{
-			SetMode(Mode::FIDO);
 			SetStatus(UiText(UiTextId::EnterPinAndTouch), query);
 			return S_OK;
 		}
+		work = std::make_shared<UsbOperation>();
+		work->challenge = _challenge;
+		if (_selectedDevice)
+		{
+			work->device = std::exchange(_selectedDevice, std::nullopt);
+			work->pin = Convert::ToString(_configuration->credential.fidoPin);
+			ClearPin();
+			if (work->challenge != _challenge) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+			if (work->pin.empty())
+			{
+				FullReset();
+				SetStatus(UiText(UiTextId::KeyVerificationFailed), query);
+				return E_INVALIDARG;
+			}
+		}
+		if (credUi)
+		{
+			if (!UsbOperation::Start(work))
+			{
+				FullReset();
+				SetStatus(UiText(UiTextId::SignInVerificationUnavailable), query);
+				return E_FAIL;
+			}
+			_usb = work;
+		}
+		else
+		{
+			work->status = work->Run([&] { return work->challenge == _challenge && (!query || query->QueryContinue() == S_OK); },
+				[&] { SetStatus(UiText(UiTextId::TouchKey), query); });
+			ClearSecret(work->pin);
+		}
 	}
-
-	if (!_selectedDevice)
-	{
-		ResetMfa();
-		SetMode(Mode::USERNAME_PASSWORD);
-		SetStatus(UiText(UiTextId::KeyVerificationFailed), query);
-		return E_ACCESSDENIED;
-	}
-	SetStatus(UiText(UiTextId::TouchKey), query);
-	std::string pin = Convert::ToString(_configuration->credential.fidoPin);
-	SecretGuard guard(pin);
-	ClearPin();
-	FIDOSignResponse assertion;
-	const int fidoStatus = _selectedDevice->Sign(_challenge->request, _challenge->origin, pin, assertion, keepGoing);
-	ClearSecret(pin);
-	if (fidoStatus == FIDO_ERR_KEEPALIVE_CANCEL)
+	const DWORD wait = credUi ? WaitForSingleObject(work->ready, 150) : WAIT_OBJECT_0;
+	if (query && query->QueryContinue() != S_OK)
 	{
 		FullReset();
 		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	}
-	if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-	if (expired()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-	if (fidoStatus != FIDO_OK)
+	if (work->challenge != _challenge) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+	if (wait == WAIT_TIMEOUT)
 	{
-		ResetMfa();
-		SetMode(Mode::USERNAME_PASSWORD);
-		SetStatus(UiText(UiTextId::KeyVerificationFailed), query);
-		return E_ACCESSDENIED;
+		DWORD adjacent = FID_PASSWORD;
+		GetSubmitButtonValue(FID_SUBMIT_BUTTON, &adjacent);
+		_states[adjacent].cpfis = CPFIS_READONLY;
+		_submitLabel = UiText(UiTextId::ContinueButton);
+		if (_events)
+		{
+			_events->SetFieldInteractiveState(EventCredential(), adjacent, CPFIS_READONLY);
+			_events->SetFieldString(EventCredential(), FID_SUBMIT_BUTTON, _submitLabel);
+		}
+		SetStatus(UiText(UiTextId::TouchAndContinue), query);
+		return S_OK;
 	}
-	return VerifyAssertion(assertion, query);
+	if (wait != WAIT_OBJECT_0)
+	{
+		FullReset();
+		SetStatus(UiText(UiTextId::SignInVerificationUnavailable), query);
+		return E_FAIL;
+	}
+	_usb.reset();
+	const int status = work->status;
+	if (status == FIDO_ERR_KEEPALIVE_CANCEL)
+	{
+		FullReset();
+		if (credUi) SetStatus(UiText(UiTextId::KeyVerificationCancelled), query);
+		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+	}
+	if (status == FIDO_ERR_TIMEOUT || status == FIDO_ERR_USER_ACTION_TIMEOUT || status == FIDO_ERR_ACTION_TIMEOUT ||
+		GetTickCount64() >= work->challenge->request.deadlineMs)
+	{
+		FullReset();
+		SetStatus(UiText(UiTextId::KeyVerificationExpired), query);
+		return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+	}
+	if (status != FIDO_OK)
+	{
+		if (credUi) FullReset();
+		else { ResetMfa(); SetMode(Mode::USERNAME_PASSWORD); }
+		const bool missing = status == FIDO_ERR_NOTFOUND;
+		SetStatus(UiText(missing ? UiTextId::NoSecurityKeyDetected : UiTextId::KeyVerificationFailed), query);
+		return missing ? HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_AVAILABLE) : E_ACCESSDENIED;
+	}
+	if (work->needsPin)
+	{
+		_selectedDevice = std::move(work->device);
+		SetMode(Mode::FIDO);
+		SetStatus(UiText(UiTextId::EnterPinAndTouch), query);
+		return S_OK;
+	}
+	return VerifyAssertion(work->assertion, query);
 }
 
 HRESULT CCredential::VerifyAssertion(const FIDOSignResponse& assertion, IQueryContinueWithStatus* query)

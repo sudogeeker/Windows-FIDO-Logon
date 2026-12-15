@@ -72,6 +72,8 @@ private:
 	HRESULT SetMode(Mode mode);
 	void SetStatus(PCWSTR text, IQueryContinueWithStatus* query);
 	HRESULT Authenticate(IQueryContinueWithStatus* query);
+	struct UsbOperation;
+	HRESULT AuthenticateUsb(IQueryContinueWithStatus* query);
 	HRESULT VerifyAssertion(const FIDOSignResponse& assertion, IQueryContinueWithStatus* query);
 	void ResetMfa();
 	void ClearPin();
@@ -85,6 +87,7 @@ private:
 	ICredentialProviderCredentialEvents* _events = nullptr;
 	localfido::BrokerClient _broker;
 	std::shared_ptr<localfido::AuthenticationChallenge> _challenge;
+	std::shared_ptr<UsbOperation> _usb;
 	std::optional<FIDODevice> _selectedDevice;
 	std::wstring _userSid;
 	std::wstring _sid;
