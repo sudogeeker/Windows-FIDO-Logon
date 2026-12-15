@@ -1,6 +1,12 @@
 # Changelog
 
-## 1.1.0 (unreleased)
+## 1.1.1
+
+- Avoid a second Windows key dialog on the UAC secure desktop. Local secure credential prompts use the original PIN field and perform USB work in the background. Touch the key when it flashes, then press Enter to continue.
+- Deny protected remote secure credential prompts without using host USB or falling back to a password. Test local elevation and recovery before deployment.
+- Recognize the built-in Windows RemoteDeviceLockFilter by its CLSID and System32 registration without showing a conflict warning. Unknown or mismatched filters still trigger a warning.
+
+## 1.1.0
 
 - Protect remote interactive LogonUI and applicable Windows credential prompts by default when MFA is active. Allow separate machine-policy exclusions. Route identity-only remote hints, require fresh input and support native/WOW CredUI output. This does not change NLA or protect consent-only UAC.
 - Clarify English and Simplified Chinese Windows key prompts and distinguish cancellation, timeout and remote key failures.
