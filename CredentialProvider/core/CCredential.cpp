@@ -252,11 +252,19 @@ HRESULT CCredential::SetComboBoxSelectedValue(DWORD, DWORD)
 	return E_NOTIMPL;
 }
 
+CREDENTIAL_PROVIDER_FIELD_STATE CCredential::StatusFieldState() const
+{
+	return _configuration->provider.scenario == CPUS_CREDUI && !*_status ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE;
+}
+
 void CCredential::SetStatus(PCWSTR text, IQueryContinueWithStatus* query)
 {
 	_status = text;
+	const auto state = StatusFieldState();
+	const bool changed = std::exchange(_states[FID_SMALL_TEXT].cpfs, state) != state;
 	if (query) query->SetStatusMessage(text);
 	if (_events) _events->SetFieldString(EventCredential(), FID_SMALL_TEXT, text);
+	if (_events && changed) _events->SetFieldState(EventCredential(), FID_SMALL_TEXT, state);
 }
 
 HRESULT CCredential::SetMode(Mode mode)
@@ -267,6 +275,7 @@ HRESULT CCredential::SetMode(Mode mode)
 	for (DWORD index = 0; index < FID_NUM_FIELDS; ++index)
 	{
 		_states[index] = requested[index];
+		if (index == FID_SMALL_TEXT) _states[index].cpfs = StatusFieldState();
 		if (mode == Mode::USERNAME_PASSWORD && !_userSid.empty())
 		{
 			if (index == FID_LARGE_TEXT && (_configuration->provider.scenario == CPUS_CREDUI || _configuration->isRemoteSession))

@@ -656,6 +656,7 @@ namespace
 		CCredential credential(settings);
 		auto tile = static_cast<IConnectableCredentialProviderCredential*>(&credential);
 		Check(SUCCEEDED(credential.Initialize(username.c_str(), sid.c_str())), "secure CredUI initialization");
+		CheckState(tile, FID_SMALL_TEXT, CPFS_HIDDEN, CPFIS_NONE);
 		auto enterPassword = [&] {
 			Check(SUCCEEDED(tile->SetStringValue(FID_PASSWORD, L"test-only")), "secure CredUI password entry");
 		};
@@ -663,12 +664,14 @@ namespace
 			enterPassword();
 			Check(!SubmitUsb(tile, output) && ceremony.scans == 1 && !ceremony.asserted && !ceremony.verified &&
 				Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::EnterPinAndTouch), "secure prompt skipped inline PIN");
+			CheckState(tile, FID_SMALL_TEXT, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_NONE);
 			CheckState(tile, FID_FIDO_PIN, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_FOCUSED);
 			Check(!Submit(tile, output) && !ceremony.signedUsb && ceremony.started == 1, "empty PIN resubmitted a key request");
 		};
 		auto checkFailure = [&](UiTextId reason) {
 			Check(!ceremony.asserted && ceremony.cancelled == 1 && Text(tile, FID_SMALL_TEXT) == UiText(reason) &&
 				Text(tile, FID_PASSWORD).empty() && Text(tile, FID_FIDO_PIN).empty(), "secure failure retained a secret or session");
+			CheckState(tile, FID_SMALL_TEXT, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_NONE);
 			CheckState(tile, FID_PASSWORD, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_FOCUSED);
 		};
 		ceremony = {};
@@ -707,6 +710,7 @@ namespace
 		while (!gate->waiting && GetTickCount64() - started < 3000) Sleep(5);
 		Check(gate->waiting && !Submit(tile, output) && ceremony.signedUsb == 1, "repeated submit started another assertion");
 		Check(SUCCEEDED(credential.Disconnect()), "disconnect while waiting for touch");
+		CheckState(tile, FID_SMALL_TEXT, CPFS_HIDDEN, CPFIS_NONE);
 		while (!gate->cancelled && GetTickCount64() - started < 4000) Sleep(5);
 		Check(gate->cancelled && ceremony.cancelled == 1 && Text(tile, FID_PASSWORD).empty() &&
 			!Submit(tile, output) && !ceremony.verified, "late USB success authorized a disconnected tile");
@@ -810,6 +814,7 @@ void TestSignInScenarios(bool native)
 	ComPtr<ICredentialProviderCredential> tile;
 	Check(SUCCEEDED(provider->GetCredentialAt(0, &tile)), "CredUI did not enumerate input");
 	CheckSid(tile.Get(), sid.c_str());
+	CheckState(tile.Get(), FID_SMALL_TEXT, CPFS_HIDDEN, CPFIS_NONE);
 	Check(Text(tile.Get(), FID_PASSWORD).empty() && Text(tile.Get(), FID_LARGE_TEXT) == username, "password reused or account hidden");
 	auto settings = std::make_shared<Configuration>();
 	settings->provider.scenario = CPUS_LOGON;

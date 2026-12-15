@@ -70,6 +70,7 @@ private:
 	ICredentialProviderCredential* EventCredential() { return static_cast<IConnectableCredentialProviderCredential*>(this); }
 	PCWSTR InitialPrompt() const;
 	HRESULT SetMode(Mode mode);
+	CREDENTIAL_PROVIDER_FIELD_STATE StatusFieldState() const;
 	void SetStatus(PCWSTR text, IQueryContinueWithStatus* query);
 	HRESULT Authenticate(IQueryContinueWithStatus* query);
 	struct UsbOperation;

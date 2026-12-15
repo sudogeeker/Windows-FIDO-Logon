@@ -47,7 +47,7 @@
 
 ## 显示与重试行为
 
-- FID_SMALL_TEXT 在用户名/密码、安全密钥和修改密码三个阶段均显示；绑定用户和“其他用户”的初始内容均为空；提交时缺少输入才显示 M18 或 M02，L02 只描述该字段本身，并非持久副标题。
+- 登录和解锁界面保留 FID_SMALL_TEXT 的位置；CredUI（包括要求输入凭据的 UAC）仅在有消息时显示该行，清空后收起。绑定用户和“其他用户”的初始内容均为空；提交时缺少输入才显示 M18 或 M02，L02 只描述该字段本身，并非持久副标题。
 - Connect 过程中的提示会同时通过 IQueryContinueWithStatus::SetStatusMessage 和 FID_SMALL_TEXT 提交给 LogonUI；后续消息会替换前一条，完整重置时清空提示。
 - ReportResult 的主状态或子状态为 STATUS_WRONG_PASSWORD 时，在错误区返回 M16；其他一般失败返回 M17。STATUS_LOGON_FAILURE 本身不足以认定密码错误。
 - 密码过期或必须修改时，在错误/警告区返回 M15；修改密码输入校验或打包失败仍返回 M14。

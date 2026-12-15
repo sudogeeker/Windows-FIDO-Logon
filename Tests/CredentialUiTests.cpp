@@ -63,6 +63,7 @@ namespace
 	{
 		std::wstring visiblePin;
 		std::wstring smallText;
+		CREDENTIAL_PROVIDER_FIELD_STATE smallTextState = CPFS_HIDDEN;
 		DWORD submitAdjacentTo = FID_PASSWORD;
 		std::wstring visiblePassword;
 		ULONG references = 1;
@@ -79,7 +80,7 @@ namespace
 		ULONG STDMETHODCALLTYPE Release() override { return --references; }
 		HRESULT STDMETHODCALLTYPE SetFieldState(ICredentialProviderCredential*, DWORD field, CREDENTIAL_PROVIDER_FIELD_STATE state) override
 		{
-			if (field == FID_SMALL_TEXT) Require(state == CPFS_DISPLAY_IN_SELECTED_TILE, "small-text area was hidden");
+			if (field == FID_SMALL_TEXT) smallTextState = state;
 			return S_OK;
 		}
 		HRESULT STDMETHODCALLTYPE SetFieldInteractiveState(ICredentialProviderCredential*, DWORD, CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE) override { return S_OK; }
@@ -138,6 +139,32 @@ namespace
 			FieldText(credential, FID_SMALL_TEXT).empty(),
 			"tile shows an initial input prompt");
 		Require(events.smallText.empty(), "tile received an unexpected initial status message");
+	}
+
+	void TestCredUiStatusLayout()
+	{
+		auto configuration = std::make_shared<Configuration>();
+		configuration->provider.scenario = CPUS_CREDUI;
+		configuration->provider.flags = CREDUIWIN_SECURE_PROMPT;
+		CredentialEvents events;
+		CCredential credential(configuration);
+		Require(SUCCEEDED(credential.Initialize(L"alice", L"S-1-5-21-1-2-3-1001")) &&
+			SUCCEEDED(credential.Advise(&events)), "secure CredUI setup failed");
+		auto checkStatus = [&](CREDENTIAL_PROVIDER_FIELD_STATE expected, PCWSTR message)
+		{
+			CREDENTIAL_PROVIDER_FIELD_STATE state;
+			CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE interactive;
+			Require(SUCCEEDED(credential.GetFieldState(FID_SMALL_TEXT, &state, &interactive)) &&
+				state == expected && interactive == CPFIS_NONE && FieldText(credential, FID_SMALL_TEXT) == message,
+				"incorrect CredUI status row");
+			Require(events.smallTextState == expected && events.smallText == message,
+				"CredUI was not notified of the status row change");
+		};
+		checkStatus(CPFS_HIDDEN, L"");
+		Require(credential.Connect(nullptr) == E_INVALIDARG, "empty CredUI password accepted");
+		checkStatus(CPFS_DISPLAY_IN_SELECTED_TILE, UiText(UiTextId::EnterPasswordPrompt));
+		Require(SUCCEEDED(credential.SetDeselected()), "CredUI deselection failed");
+		checkStatus(CPFS_HIDDEN, L"");
 	}
 
 	void TestCredentialCallbacks()
@@ -226,6 +253,7 @@ namespace
 			checkPinCleared();
 			Require(events.visiblePassword.empty(), "LogonUI retained password after reset");
 			CheckInitialTile(credential, events);
+			Require(events.smallTextState == CPFS_DISPLAY_IN_SELECTED_TILE, "LogonUI status row was hidden");
 		}
 		enterPin();
 		credential.SetStringValue(FID_PASSWORD, L"secret");
@@ -254,6 +282,7 @@ int main(int argc, char** argv)
 		const bool native = argc == 1;
 		Require(native || (argc == 2 && std::string(argv[1]) == "--callbacks"), "unknown test selection");
 		TestKeyPrompts();
+		TestCredUiStatusLayout();
 		TestCredentialCallbacks();
 		TestProviderEnumeration();
 		TestSignInScenarios(native);
