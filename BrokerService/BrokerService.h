@@ -57,7 +57,7 @@ private:
 	nlohmann::json HandleApproval(const Caller& caller, const nlohmann::json& request, localfido::Vault& vault, bool consume);
 	nlohmann::json IssueChallenge(Session& session, const localfido::AccountRecord* account);
 	void ApplyPolicy(localfido::Vault& vault, const std::wstring& sid, bool enabled, bool allowFilterConflict);
-	bool VerifySessionAssertion(localfido::Vault& vault, const Session& session, const nlohmann::json& assertion, bool& counterChanged, std::string& error);
+	void VerifySessionAssertion(localfido::Vault& vault, const Session& session, const nlohmann::json& assertion);
 	nlohmann::json CreateAuthChallenge(const Session& session, const localfido::AccountRecord& account);
 	nlohmann::json CreateRegistrationChallenge(const Session& session, const localfido::AccountRecord* account);
 	std::string PutSession(Session& session);

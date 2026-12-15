@@ -42,7 +42,7 @@
 | M23 | KeyVerificationCancelled | 已取消安全密钥验证。 | Security key verification was canceled. |
 | M24 | AccountNotAllowed | 请选择允许执行此操作的本地账户。 | Choose a local account allowed for this request. |
 | M25 | WindowsPromptUnavailable | Windows 无法在此处显示安全密钥验证提示。请联系管理员。 | Windows cannot show the security key prompt here. Contact your administrator. |
-| M26 | TouchAndContinue | 如果安全密钥闪烁，请触摸它。按 Enter 键继续。 | If your security key flashes, touch it. Press Enter to continue. |
+| M26 | WaitingForKey | 安全密钥闪烁时，请触摸它。 | Touch your security key when it flashes. |
 | L12 | ProviderLabel | 密码和安全密钥 | Password and security key |
 
 ## 显示与重试行为
@@ -52,6 +52,7 @@
 - ReportResult 的主状态或子状态为 STATUS_WRONG_PASSWORD 时，在错误区返回 M16；其他一般失败返回 M17。STATUS_LOGON_FAILURE 本身不足以认定密码错误。
 - 密码过期或必须修改时，在错误/警告区返回 M15；修改密码输入校验或打包失败仍返回 M14。
 - PIN 转换为本次设备调用使用的临时值后，立即清空配置、字段缓冲区和 LogonUI 输入框；设备调用结束后清零临时值。
+- 在本机安全桌面的凭据提示中，等待触摸时隐藏 PIN 输入框。密钥验证成功后请求 Windows 自动提交，不再要求重新输入 PIN。
 - 登录结果回调、断开/取消、切换用户、取消选择和完整重置都会清除对应 PIN 状态，不提供跨次复用。
 
 ## 来源与补充文字

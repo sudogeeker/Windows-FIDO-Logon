@@ -201,6 +201,11 @@ namespace
 		localfido::LocalCredentialStore store(primary.wstring());
 		Fixture fixture;
 		const auto credentialId = Convert::Base64URLEncode(fixture.credentialId);
+		auto authenticate = [&](TestBroker& broker, uint32_t counter)
+		{
+			const auto challenge = broker.Call({ {"op", "begin_auth"}, {"sid", target} });
+			return broker.Call(FinishRequest(fixture, challenge, counter)).at("ok").get<bool>();
+		};
 		auto policy = [&](TestBroker& broker, bool enabled)
 		{
 			auto request = owner;
@@ -209,10 +214,22 @@ namespace
 			const auto pending = broker.Call(request);
 			Require(pending.at("ok").get<bool>(), "password-authorized policy request failed");
 			const auto approval = pending.at("approvalId");
+			const bool elevated = localfido::IsCurrentProcessElevated();
+			if (!enabled)
+			{
+				Require(authenticate(broker, 2), "UAC assertion failed during disable approval");
+				const auto details = broker.Call({ {"op", "describe_approval"}, {"approvalId", approval} });
+				if (elevated)
+					Require(details.at("ok") && details.at("sid") == target && details.at("action") == "disable" &&
+						details.at("credentialCount") == 1, "UAC counter update invalidated disable approval");
+				else Require(!details.at("ok"), "UAC assertion granted administrator access");
+				Require(broker.Call(status).at("enforced") && authenticate(broker, 3),
+					"pending approval changed enforcement or blocked further authentication");
+			}
 			const json approve = { {"op", "approve"}, {"approvalId", approval},
 				{"action", enabled ? "enable" : "disable"}, {"credentialCount", 1} };
 			const auto result = broker.Call(approve);
-			if (localfido::IsCurrentProcessElevated())
+			if (elevated)
 				Require(result.at("ok").get<bool>() && !broker.Call(approve).at("ok"), "policy approval or replay protection failed");
 			else
 			{
@@ -260,9 +277,12 @@ namespace
 			Require(enrolled.at("found") && !enrolled.at("enforced") && enrolled.at("credentials").at(0).at("credentialId") == credentialId,
 				"enrolled credential not found");
 			CheckManagement(broker, fixture, owner, registry);
+			const auto stale = broker.Call({ {"op", "begin_test"}, {"sid", target},
+				{"credentialId", credentialId}, {"requestApproval", true} }).at("approvalId");
 			policy(broker, true);
-			const auto challenge = broker.Call({ {"op", "begin_auth"}, {"sid", target} });
-			Require(broker.Call(FinishRequest(fixture, challenge, 1)).at("ok").get<bool>(), "counter update failed");
+			Require(authenticate(broker, 1), "counter update failed");
+			Require(!broker.Call({ {"op", "approve"}, {"approvalId", stale}, {"action", "test"}, {"credentialCount", 1} }).at("ok"),
+				"counter update revived an approval invalidated by a policy change");
 			Require(store.ValidateMaintenance() != ERROR_SUCCESS, "maintenance allowed with active policy");
 		}
 		{
@@ -270,13 +290,13 @@ namespace
 			const auto restored = broker.Call(status);
 			Require(restored.at("enforced") && restored.at("credentials").at(0).at("signCount") == 1,
 				"restart lost enforcement or counter");
-			const auto challenge = broker.Call({ {"op", "begin_auth"}, {"sid", target} });
-			Require(!broker.Call(FinishRequest(fixture, challenge, 1)).at("ok"), "reused counter accepted after restart");
+			Require(!authenticate(broker, 1), "reused counter accepted after restart");
 			auto removal = owner;
 			removal["op"] = "remove_with_password";
 			removal["credentialId"] = credentialId;
 			Require(!broker.Call(removal).at("ok"), "Broker removed the last protected key");
 			policy(broker, false);
+			Require(broker.Call(status).at("credentials").at(0).at("signCount") == 3, "disable approval lost the latest counter");
 			Require(broker.Call(removal).at("ok").get<bool>() && broker.Call(status).at("credentials").empty(),
 				"password-authorized removal failed");
 			Require(store.ValidateMaintenance() == ERROR_SUCCESS, "maintenance blocked after disabling enforcement");

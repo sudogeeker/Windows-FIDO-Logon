@@ -22,6 +22,12 @@
 #include <cwchar>
 #include <new>
 #include <utility>
+#include <wrl/client.h>
+
+namespace
+{
+	constexpr wchar_t kUsbWindowClass[] = L"WindowsFidoLogon.UsbCompletion";
+}
 
 struct CCredential::UsbOperation
 {
@@ -92,7 +98,8 @@ struct CCredential::UsbOperation
 	}
 };
 
-CCredential::CCredential(std::shared_ptr<Configuration> configuration) : _configuration(std::make_unique<Configuration>())
+CCredential::CCredential(std::shared_ptr<Configuration> configuration) :
+	_owner(configuration), _configuration(std::make_unique<Configuration>())
 {
 	// Copy only settings; secrets, mode and event ownership are per credential.
 	_configuration->isRemoteSession = configuration->isRemoteSession;
@@ -104,6 +111,7 @@ CCredential::CCredential(std::shared_ptr<Configuration> configuration) : _config
 
 CCredential::~CCredential()
 {
+	StopUsbWatch();
 	UnAdvise();
 	if (_challenge) _broker.CancelSession(_challenge->sessionId);
 	DllRelease();
@@ -129,14 +137,21 @@ HRESULT CCredential::Advise(ICredentialProviderCredentialEvents* events)
 HRESULT CCredential::UnAdvise()
 {
 	if (_events) { _events->Release(); _events = nullptr; }
-	if (_configuration->provider.scenario == CPUS_CREDUI && (_challenge || _authorizedUntil)) FullReset();
+	if (_configuration->provider.scenario == CPUS_CREDUI && (_challenge || (_authorizedUntil && !AutoSubmitReady()))) FullReset();
 	return S_OK;
+}
+
+bool CCredential::AutoSubmitReady() const
+{
+	const auto owner = _owner.lock();
+	return owner && owner->provider.autoSubmit == this && owner->provider.events &&
+		_keyVerified && !_retired && !_submitted && GetTickCount64() < _authorizedUntil;
 }
 
 HRESULT CCredential::SetSelected(BOOL* autoLogon)
 {
 	if (!autoLogon) return E_INVALIDARG;
-	*autoLogon = FALSE;
+	*autoLogon = AutoSubmitReady() ? TRUE : FALSE;
 	return _retired ? E_UNEXPECTED : S_OK;
 }
 
@@ -213,8 +228,13 @@ HRESULT CCredential::GetComboBoxValueAt(DWORD, DWORD, PWSTR*)
 HRESULT CCredential::GetSubmitButtonValue(DWORD field, DWORD* adjacentTo)
 {
 	if (field != FID_SUBMIT_BUTTON || !adjacentTo) return E_INVALIDARG;
-	*adjacentTo = _configuration->mode == Mode::CHANGE_PASSWORD ? FID_NEW_PASS_2 :
-		(_configuration->mode == Mode::FIDO ? FID_FIDO_PIN : FID_PASSWORD);
+	switch (_configuration->mode)
+	{
+	case Mode::CHANGE_PASSWORD: *adjacentTo = FID_NEW_PASS_2; break;
+	case Mode::FIDO: *adjacentTo = FID_FIDO_PIN; break;
+	case Mode::CREDUI_WAIT: *adjacentTo = FID_SMALL_TEXT; break;
+	default: *adjacentTo = FID_PASSWORD; break;
+	}
 	return S_OK;
 }
 
@@ -235,7 +255,11 @@ HRESULT CCredential::SetStringValue(DWORD field, PCWSTR value)
 			_configuration->credential.password != value) FullReset();
 		target = &_configuration->credential.password;
 		break;
-	case FID_FIDO_PIN: target = &_configuration->credential.fidoPin; break;
+	case FID_FIDO_PIN:
+		if (*value && _configuration->provider.scenario == CPUS_CREDUI &&
+			(_configuration->mode != Mode::FIDO || !_selectedDevice)) return E_ACCESSDENIED;
+		target = &_configuration->credential.fidoPin;
+		break;
 	case FID_NEW_PASS_1: target = &_configuration->credential.newPassword1; break;
 	case FID_NEW_PASS_2: target = &_configuration->credential.newPassword2; break;
 	default: return E_INVALIDARG;
@@ -270,12 +294,14 @@ void CCredential::SetStatus(PCWSTR text, IQueryContinueWithStatus* query)
 HRESULT CCredential::SetMode(Mode mode)
 {
 	_configuration->mode = mode;
-	const FIELD_STATE_PAIR* requested = mode == Mode::FIDO ? s_rgScenarioFido :
+	const FIELD_STATE_PAIR* requested = (mode == Mode::FIDO || mode == Mode::CREDUI_WAIT) ? s_rgScenarioFido :
 		(mode == Mode::CHANGE_PASSWORD ? s_rgScenarioChangePassword : s_rgScenarioUsernamePassword);
 	for (DWORD index = 0; index < FID_NUM_FIELDS; ++index)
 	{
 		_states[index] = requested[index];
 		if (index == FID_SMALL_TEXT) _states[index].cpfs = StatusFieldState();
+		if (mode == Mode::CREDUI_WAIT && (index == FID_FIDO_PIN || (index == FID_SUBMIT_BUTTON && !_keyVerified)))
+			_states[index] = { CPFS_HIDDEN, CPFIS_NONE };
 		if (mode == Mode::USERNAME_PASSWORD && !_userSid.empty())
 		{
 			if (index == FID_LARGE_TEXT && (_configuration->provider.scenario == CPUS_CREDUI || _configuration->isRemoteSession))
@@ -303,6 +329,7 @@ HRESULT CCredential::SetMode(Mode mode)
 
 void CCredential::ResetMfa()
 {
+	StopUsbWatch();
 	_authorizedUntil = 0;
 	_keyVerified = false;
 	_submitted = false;
@@ -350,7 +377,6 @@ HRESULT CCredential::Authenticate(IQueryContinueWithStatus* query)
 {
 	if (_retired) return E_UNEXPECTED;
 	if (_submitted) return E_UNEXPECTED;
-	_authorizedUntil = 0;
 	const auto keepGoing = [query] { return !query || query->QueryContinue() == S_OK; };
 	auto cancelled = [&]()
 	{
@@ -362,6 +388,14 @@ HRESULT CCredential::Authenticate(IQueryContinueWithStatus* query)
 		return false;
 	};
 	if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+	if (_configuration->mode == Mode::CREDUI_WAIT && _keyVerified)
+	{
+		if (GetTickCount64() < _authorizedUntil) return S_OK;
+		FullReset();
+		SetStatus(UiText(UiTextId::KeyVerificationExpired), query);
+		return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+	}
+	_authorizedUntil = 0;
 	auto expired = [&]()
 	{
 		if (!_challenge || !_challenge->request.deadlineMs || GetTickCount64() < _challenge->request.deadlineMs) return false;
@@ -465,6 +499,64 @@ HRESULT CCredential::Authenticate(IQueryContinueWithStatus* query)
 	return AuthenticateUsb(query);
 }
 
+bool CCredential::WatchUsb()
+{
+	WNDCLASSW type{};
+	type.hInstance = HINST_THISDLL;
+	type.lpszClassName = kUsbWindowClass;
+	type.lpfnWndProc = UsbWindowProc;
+	if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+	_usbWindow = CreateWindowExW(0, kUsbWindowClass, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, HINST_THISDLL, nullptr);
+	if (!_usbWindow)
+	{
+		UnregisterClassW(kUsbWindowClass, HINST_THISDLL);
+		return false;
+	}
+	SetLastError(ERROR_SUCCESS);
+	SetWindowLongPtrW(_usbWindow, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+	return GetLastError() == ERROR_SUCCESS && SetTimer(_usbWindow, 1, 50, nullptr) != 0;
+}
+
+void CCredential::StopUsbWatch()
+{
+	if (!_usbWindow) return;
+	const auto owner = _owner.lock();
+	if (owner && owner->provider.autoSubmit == this) owner->provider.autoSubmit = nullptr;
+	SetWindowLongPtrW(_usbWindow, GWLP_USERDATA, 0);
+	DestroyWindow(std::exchange(_usbWindow, nullptr));
+	UnregisterClassW(kUsbWindowClass, HINST_THISDLL);
+}
+
+LRESULT CALLBACK CCredential::UsbWindowProc(HWND window, UINT message, WPARAM parameter, LPARAM data)
+{
+	if (message != WM_TIMER) return DefWindowProcW(window, message, parameter, data);
+	Microsoft::WRL::ComPtr<CCredential> credential = reinterpret_cast<CCredential*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+	if (credential && credential->_usbWindow == window) credential->OnUsbReady();
+	return 0;
+}
+
+void CCredential::OnUsbReady()
+{
+	if (!_usb)
+	{
+		if (_authorizedUntil && GetTickCount64() >= _authorizedUntil)
+		{
+			FullReset();
+			SetStatus(UiText(UiTextId::KeyVerificationExpired), nullptr);
+		}
+		return;
+	}
+	if (WaitForSingleObject(_usb->ready, 0) == WAIT_TIMEOUT && GetTickCount64() < _usb->challenge->request.deadlineMs) return;
+	if (FAILED(Connect(nullptr)) || !_keyVerified || !_authorizedUntil || !_usbWindow) return;
+	SetMode(Mode::CREDUI_WAIT);
+	const auto owner = _owner.lock();
+	if (!owner || !owner->provider.events || !_keyVerified || GetTickCount64() >= _authorizedUntil) return;
+	auto& provider = owner->provider;
+	Microsoft::WRL::ComPtr<ICredentialProviderEvents> events = provider.events;
+	provider.autoSubmit = this;
+	if (events->CredentialsChanged(provider.context) != S_OK && provider.autoSubmit == this) provider.autoSubmit = nullptr;
+}
+
 HRESULT CCredential::AuthenticateUsb(IQueryContinueWithStatus* query)
 {
 	const bool credUi = _configuration->provider.scenario == CPUS_CREDUI;
@@ -508,7 +600,7 @@ HRESULT CCredential::AuthenticateUsb(IQueryContinueWithStatus* query)
 			ClearSecret(work->pin);
 		}
 	}
-	const DWORD wait = credUi ? WaitForSingleObject(work->ready, 150) : WAIT_OBJECT_0;
+	const DWORD wait = credUi ? WaitForSingleObject(work->ready, _usbWindow ? 0 : 150) : WAIT_OBJECT_0;
 	if (query && query->QueryContinue() != S_OK)
 	{
 		FullReset();
@@ -517,16 +609,15 @@ HRESULT CCredential::AuthenticateUsb(IQueryContinueWithStatus* query)
 	if (work->challenge != _challenge) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	if (wait == WAIT_TIMEOUT)
 	{
-		DWORD adjacent = FID_PASSWORD;
-		GetSubmitButtonValue(FID_SUBMIT_BUTTON, &adjacent);
-		_states[adjacent].cpfis = CPFIS_READONLY;
-		_submitLabel = UiText(UiTextId::ContinueButton);
-		if (_events)
+		if (_usbWindow) return S_OK;
+		if (!WatchUsb())
 		{
-			_events->SetFieldInteractiveState(EventCredential(), adjacent, CPFIS_READONLY);
-			_events->SetFieldString(EventCredential(), FID_SUBMIT_BUTTON, _submitLabel);
+			FullReset();
+			SetStatus(UiText(UiTextId::SignInVerificationUnavailable), query);
+			return E_FAIL;
 		}
-		SetStatus(UiText(UiTextId::TouchAndContinue), query);
+		SetStatus(UiText(UiTextId::WaitingForKey), query);
+		SetMode(Mode::CREDUI_WAIT);
 		return S_OK;
 	}
 	if (wait != WAIT_OBJECT_0)
@@ -560,6 +651,7 @@ HRESULT CCredential::AuthenticateUsb(IQueryContinueWithStatus* query)
 	}
 	if (work->needsPin)
 	{
+		StopUsbWatch();
 		_selectedDevice = std::move(work->device);
 		SetMode(Mode::FIDO);
 		SetStatus(UiText(UiTextId::EnterPinAndTouch), query);

@@ -225,6 +225,14 @@ HRESULT CProvider::GetCredentialCount(DWORD* count, DWORD* defaultIndex, BOOL* a
 	const HRESULT status = CreateCredentials();
 	if (FAILED(status)) return status;
 	*count = static_cast<DWORD>(_credentials.size());
+	if (!_configuration->provider.autoSubmit) return S_OK;
+	for (DWORD index = 0; index < *count; ++index)
+	{
+		if (!_credentials[index]->AutoSubmitReady()) continue;
+		*defaultIndex = index;
+		*autoLogon = TRUE;
+		break;
+	}
 	return S_OK;
 }
 

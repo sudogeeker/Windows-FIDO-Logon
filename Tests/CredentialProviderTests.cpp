@@ -41,6 +41,7 @@ namespace
 		bool hasPin = true;
 		int usbStatus = FIDO_OK, scans = 0, selections = 0, signedUsb = 0;
 		bool usbVerified = false;
+		ULONGLONG lifetime = 30000;
 		std::shared_ptr<TouchGate> gate;
 	} ceremony;
 
@@ -50,6 +51,48 @@ namespace
 	{
 		if (!ok) throw std::runtime_error(message);
 	}
+
+	void PumpUntil(const std::function<bool()>& done)
+	{
+		const auto deadline = GetTickCount64() + 5000;
+		while (!done())
+		{
+			Check(GetTickCount64() < deadline, "timed out waiting for the CredUI callback");
+			MSG message{};
+			while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+			{
+				TranslateMessage(&message);
+				DispatchMessageW(&message);
+			}
+			MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
+		}
+	}
+
+	struct ProviderEvents : ICredentialProviderEvents
+	{
+		ULONG references = 1;
+		unsigned notifications = 0;
+		DWORD thread = 0;
+		UINT_PTR context = 0;
+		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override
+		{
+			if (!value) return E_INVALIDARG;
+			*value = nullptr;
+			if (iid != IID_IUnknown && iid != __uuidof(ICredentialProviderEvents)) return E_NOINTERFACE;
+			*value = static_cast<ICredentialProviderEvents*>(this);
+			AddRef();
+			return S_OK;
+		}
+		ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+		ULONG STDMETHODCALLTYPE Release() override { return --references; }
+		HRESULT STDMETHODCALLTYPE CredentialsChanged(UINT_PTR value) override
+		{
+			++notifications;
+			thread = GetCurrentThreadId();
+			context = value;
+			return S_OK;
+		}
+	};
 
 	struct User : ICredentialProviderUser
 	{
@@ -333,7 +376,7 @@ bool localfido::BrokerClient::BeginAuthentication(const std::wstring& sid, Authe
 	ceremony.sid = sid;
 	challenge.enforced = ceremony.enforced;
 	challenge.sessionId = "test-session";
-	challenge.request.deadlineMs = GetTickCount64() + 30000;
+	challenge.request.deadlineMs = GetTickCount64() + ceremony.lifetime;
 	return ceremony.begin;
 }
 
@@ -623,13 +666,95 @@ namespace
 
 	bool SubmitUsb(ICredentialProviderCredential* tile, Packed& output)
 	{
-		const auto limit = GetTickCount64() + 5000;
-		do
+		if (Submit(tile, output)) return true;
+		PumpUntil([&] { return Text(tile, FID_SMALL_TEXT) != UiText(UiTextId::WaitingForKey); });
+		return false;
+	}
+
+	void TestCredUiAutoSubmit(const std::wstring& username, const std::wstring& sid, bool native)
+	{
+		User local;
+		local.sid = sid;
+		UserArray users;
+		users.users = { &local };
+		users.options = CPAO_EMPTY_LOCAL;
+		ProviderEvents events;
+		ComPtr<ICredentialProvider> provider;
+		ComPtr<ICredentialProviderSetUserArray> receiver;
+		Check(SUCCEEDED(CSample_CreateInstance(IID_PPV_ARGS(&provider))) && SUCCEEDED(provider.As(&receiver)) &&
+			SUCCEEDED(SetScenario(provider.Get(), CPUS_CREDUI, CREDUIWIN_SECURE_PROMPT)) &&
+			SUCCEEDED(receiver->SetUserArray(&users)) && SUCCEEDED(provider->Advise(&events, 42)), "secure provider setup");
+		CheckCount(provider.Get(), 2);
+		ComPtr<ICredentialProviderCredential> tile;
+		Check(SUCCEEDED(provider->GetCredentialAt(1, &tile)), "missing other-user CredUI tile");
+		Packed output;
+		auto start = [&](ULONGLONG lifetime = 30000) {
+			ceremony = {};
+			ceremony.lifetime = lifetime;
+			ceremony.gate = std::make_shared<TouchGate>();
+			Check(SUCCEEDED(tile->SetStringValue(FID_USERNAME, username.c_str())) &&
+				SUCCEEDED(tile->SetStringValue(FID_PASSWORD, L"test-only")) && !SubmitUsb(tile.Get(), output) &&
+				Text(tile.Get(), FID_SMALL_TEXT) == UiText(UiTextId::EnterPinAndTouch), "missing initial PIN prompt");
+			Check(SUCCEEDED(tile->SetStringValue(FID_FIDO_PIN, L"1234")) && !Submit(tile.Get(), output), "premature USB submission");
+			PumpUntil([&] { return ceremony.gate->waiting.load(); });
+			CheckState(tile.Get(), FID_FIDO_PIN, CPFS_HIDDEN, CPFIS_NONE);
+			CheckState(tile.Get(), FID_SUBMIT_BUTTON, CPFS_HIDDEN, CPFIS_NONE);
+			Check(tile->SetStringValue(FID_FIDO_PIN, L"9999") == E_ACCESSDENIED &&
+				Text(tile.Get(), FID_FIDO_PIN).empty() && !Submit(tile.Get(), output) &&
+				!ceremony.verified && !events.notifications && ceremony.signedUsb == 1, "accepted a second PIN or skipped touch");
+			CheckCount(provider.Get(), 2);
+		};
+		start();
+		Check(SUCCEEDED(tile->SetDeselected()), "failed to cancel secure prompt");
+		PumpUntil([&] { return ceremony.gate->cancelled.load(); });
+		Check(!ceremony.verified && !events.notifications && ceremony.cancelled == 1, "cancelled USB attempted automatic approval");
+		CheckCount(provider.Get(), 2);
+
+		start(1500);
+		PumpUntil([&] { return ceremony.gate->cancelled && Text(tile.Get(), FID_SMALL_TEXT) == UiText(UiTextId::KeyVerificationExpired); });
+		Check(!ceremony.verified && !events.notifications && ceremony.cancelled == 1 &&
+			Text(tile.Get(), FID_PASSWORD).empty(), "expired USB operation retained authorization");
+		CheckCount(provider.Get(), 2);
+
+		start();
+		ceremony.finish = false;
+		ceremony.gate->released = true;
+		PumpUntil([&] { return Text(tile.Get(), FID_SMALL_TEXT) == UiText(UiTextId::KeyVerificationIncomplete); });
+		Check(ceremony.verified == 1 && !events.notifications && Text(tile.Get(), FID_PASSWORD).empty(),
+			"rejected signature attempted automatic approval");
+		CheckCount(provider.Get(), 2);
+
+		start();
+		ceremony.gate->released = true;
+		PumpUntil([&] { return events.notifications != 0; });
+		Check(events.notifications == 1 && events.thread == GetCurrentThreadId() && events.context == 42 &&
+			ceremony.verified == 1 && ceremony.usbVerified && ceremony.signedUsb == 1, "incorrect automatic submission callback");
+		DWORD count = 0, selected = 0;
+		BOOL automatic = FALSE;
+		Check(SUCCEEDED(provider->GetCredentialCount(&count, &selected, &automatic)) && count == 2 && selected == 1 && automatic,
+			"verified CredUI tile was not selected for automatic submission");
+		ComPtr<ICredentialProviderCredential> other;
+		Check(SUCCEEDED(provider->GetCredentialAt(0, &other)) && SUCCEEDED(other->SetSelected(&automatic)) && !automatic,
+			"automatic submission escaped the verified tile");
+		Check(SUCCEEDED(tile->SetSelected(&automatic)) && automatic, "verified tile did not request submission");
+		CheckState(tile.Get(), FID_FIDO_PIN, CPFS_HIDDEN, CPFIS_NONE);
+		if (native)
 		{
-			if (Submit(tile, output)) return true;
-			if (Text(tile, FID_SMALL_TEXT) != UiText(UiTextId::TouchAndContinue)) return false;
-		} while (GetTickCount64() < limit);
-		throw std::runtime_error("USB operation did not finish");
+			Packed verified;
+			Check(Submit(tile.Get(), verified), "automatic submission did not serialize");
+			CheckNoSerialization(tile.Get());
+		}
+		else Check(SUCCEEDED(tile->SetDeselected()), "reset verified CredUI tile");
+		CheckCount(provider.Get(), 2);
+		Check(ceremony.started == 1 && ceremony.verified == 1 && events.notifications == 1, "automatic submission repeated verification");
+		events.notifications = 0;
+		start();
+		ceremony.gate->released = true;
+		PumpUntil([&] { return events.notifications != 0; });
+		Check(SUCCEEDED(provider->UnAdvise()) && events.references == 1, "provider event reference leaked");
+		CheckCount(provider.Get(), 2);
+		Check(Text(tile.Get(), FID_PASSWORD).empty() && SUCCEEDED(tile->SetSelected(&automatic)) && !automatic,
+			"closing the provider retained automatic submission");
 	}
 
 	void TestSecureCredUi(const std::wstring& username, const std::wstring& sid, bool native)
@@ -679,6 +804,11 @@ namespace
 		enterPassword();
 		Check(!SubmitUsb(tile, output) && !ceremony.verified && !ceremony.signedUsb, "missing key accepted");
 		checkFailure(UiTextId::NoSecurityKeyDetected);
+		ceremony = {};
+		requestPin();
+		tile->SetStringValue(FID_FIDO_PIN, L"9999");
+		Check(!SubmitUsb(tile, output) && !ceremony.verified, "wrong initial PIN reached the Broker");
+		checkFailure(UiTextId::KeyVerificationFailed);
 		for (const int result : { FIDO_ERR_PIN_INVALID, FIDO_ERR_KEEPALIVE_CANCEL, FIDO_ERR_USER_ACTION_TIMEOUT, FIDO_OK })
 		{
 			ceremony = {};
@@ -705,7 +835,7 @@ namespace
 		tile->SetStringValue(FID_FIDO_PIN, L"1234");
 		const auto started = GetTickCount64();
 		Check(!Submit(tile, output) && GetTickCount64() - started < 2000 &&
-			Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::TouchAndContinue) && Text(tile, FID_FIDO_PIN).empty(),
+			Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::WaitingForKey) && Text(tile, FID_FIDO_PIN).empty(),
 			"secure prompt blocked on key touch or retained PIN");
 		while (!gate->waiting && GetTickCount64() - started < 3000) Sleep(5);
 		Check(gate->waiting && !Submit(tile, output) && ceremony.signedUsb == 1, "repeated submit started another assertion");
@@ -740,22 +870,15 @@ namespace
 		requestPin();
 		tile->SetStringValue(FID_FIDO_PIN, L"1234");
 		Check(!Submit(tile, output) && !ceremony.verified, "secure CredUI completed before touch");
-		CheckState(tile, FID_FIDO_PIN, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_READONLY);
+		CheckState(tile, FID_FIDO_PIN, CPFS_HIDDEN, CPFIS_NONE);
 		ceremony.gate->released = true;
+		PumpUntil([&] { return Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::KeyVerified); });
 		if (native)
 		{
-			Check(SubmitUsb(tile, output), "verified secure CredUI did not pack");
+			Check(Submit(tile, output), "verified secure CredUI did not pack");
 			CheckNoSerialization(tile);
 		}
-		else
-		{
-			const auto limit = GetTickCount64() + 5000;
-			do
-			{
-				Check(SUCCEEDED(credential.Connect(nullptr)), "secure USB authentication failed");
-			} while (Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::TouchAndContinue) && GetTickCount64() < limit);
-			Check(Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::KeyVerified), "secure USB verification timed out");
-		}
+		else Check(SUCCEEDED(credential.Disconnect()), "reset verified secure CredUI");
 		Check(ceremony.selections == 1 && ceremony.signedUsb == 1 && ceremony.usbVerified && !ceremony.asserted &&
 			ceremony.verified == 1, "secure CredUI did not verify the selected USB key exactly once");
 		for (const auto scenario : { CPUS_LOGON, CPUS_UNLOCK_WORKSTATION })
@@ -783,6 +906,7 @@ void TestSignInScenarios(bool native)
 	CheckPackedIdentity(username, computer, package);
 	TestProviderDlls(username, computer, package);
 	TestSecureCredUi(username, sid, native);
+	if (!localfido::RemoteSession()) TestCredUiAutoSubmit(username, sid, native);
 	ComPtr<ICredentialProvider> provider;
 	Check(SUCCEEDED(CSample_CreateInstance(IID_PPV_ARGS(&provider))), "create CredUI provider");
 	Check(SetScenario(provider.Get(), CPUS_CREDUI) == S_OK, "CredUI not enabled by default");

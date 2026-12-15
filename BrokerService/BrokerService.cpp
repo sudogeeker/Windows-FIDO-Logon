@@ -30,7 +30,7 @@ using json = nlohmann::json;
 namespace
 {
 	constexpr size_t kMaximumSessions = 256;
-	constexpr size_t kMaximumSessionsPerCaller = 32;
+	constexpr int kMaximumSessionsPerCaller = 32;
 	constexpr DWORD kPipeIoTimeoutMs = 5000;
 	constexpr size_t kPipeInstances = 4;
 
@@ -471,7 +471,7 @@ json BrokerService::HandleApproval(const Caller& caller, const json& request, lo
 	std::wstring username, computer;
 	if (session.rpId != vault.rpId || session.revision != vault.revision ||
 		!localfido::ResolveLocalSid(session.targetSid, username, computer) ||
-		username != session.username) throw std::runtime_error("account changed during approval");
+		username != session.username) throw std::runtime_error("Account or MFA settings changed. Refresh and try again.");
 	const auto account = vault.FindAccount(session.targetSid);
 	const size_t count = account ? account->credentials.size() : 0;
 	if (count && session.approvalAction != "test" && session.managementChange.empty() &&
@@ -514,26 +514,32 @@ void BrokerService::ApplyPolicy(localfido::Vault& vault, const std::wstring& sid
 		throw std::runtime_error("unable to change enforcement policy (at least one registered key is required before enabling)");
 }
 
-bool BrokerService::VerifySessionAssertion(localfido::Vault& vault, const Session& session, const json& assertionValue,
-	bool& counterChanged, std::string& error)
+void BrokerService::VerifySessionAssertion(localfido::Vault& vault, const Session& session, const json& assertionValue)
 {
 	auto account = vault.FindAccount(session.targetSid);
-	if (!account || account->credentials.empty()) { error = "account has no registered credentials"; return false; }
+	if (!account || account->credentials.empty()) throw std::runtime_error("account has no registered credentials");
 	const FIDOSignResponse assertion = AssertionFromJson(assertionValue);
 	if (session.rpId != vault.rpId || (!session.selectedCredential.empty() &&
 		session.selectedCredential != assertion.assertions.front().credentialid))
-	{
-		error = "credential does not match the requested test";
-		return false;
-	}
+		throw std::runtime_error("credential does not match the requested test");
 	const auto record = std::find_if(account->credentials.begin(), account->credentials.end(), [&](const localfido::CredentialRecord& item)
 		{ return item.credentialId == assertion.assertions.front().credentialid; });
-	if (record == account->credentials.end()) { error = "credential is not registered for this SID"; return false; }
+	if (record == account->credentials.end()) throw std::runtime_error("credential is not registered for this SID");
 	uint32_t counter = 0;
-	if (!localfido::FidoVerifier::VerifyAssertion(*record, session.challenge, session.rpId, session.origin, assertion, counter, error)) return false;
-	counterChanged = record->signCount != counter;
+	std::string error;
+	if (!localfido::FidoVerifier::VerifyAssertion(*record, session.challenge, session.rpId, session.origin, assertion, counter, error))
+		throw std::runtime_error(error);
+	if (record->signCount == counter) return;
+
+	const auto previousRevision = vault.revision;
 	record->signCount = counter;
-	return true;
+	if (!_store.Save(vault)) throw std::runtime_error("unable to update credential counter");
+	for (auto& entry : _sessions)
+	{
+		auto& pending = entry.second;
+		if (pending.kind == SessionKind::Approval && pending.revision == previousRevision && pending.rpId == vault.rpId)
+			pending.revision = vault.revision;
+	}
 }
 
 bool BrokerService::Handle(const Caller& caller, json& request, json& response)
@@ -627,9 +633,7 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		Session session;
 		std::string error;
 		if (!TakeSession(request.at("sessionId").get<std::string>(), caller, SessionKind::Authentication, session, error)) throw std::runtime_error(error);
-		bool counterChanged = false;
-		if (!VerifySessionAssertion(vault, session, request.at("assertion"), counterChanged, error)) throw std::runtime_error(error);
-		if (counterChanged && !_store.Save(vault)) throw std::runtime_error("unable to update credential counter");
+		VerifySessionAssertion(vault, session, request.at("assertion"));
 		response = { {"ok", true} };
 		return true;
 	}
@@ -659,9 +663,7 @@ bool BrokerService::Handle(const Caller& caller, json& request, json& response)
 		if (!TakeSession(request.value("proofId", ""), caller, SessionKind::Management, proof, error) ||
 			proof.revision != vault.revision || proof.managementChange != ManagementChange(request))
 			throw std::runtime_error("this change requires verification with an existing key");
-		bool updated = false;
-		if (!VerifySessionAssertion(vault, proof, request.at("proof"), updated, error)) throw std::runtime_error(error);
-		if (updated && !_store.Save(vault)) throw std::runtime_error("unable to update credential counter");
+		VerifySessionAssertion(vault, proof, request.at("proof"));
 		verifiedChange = std::move(proof.managementChange);
 	}
 

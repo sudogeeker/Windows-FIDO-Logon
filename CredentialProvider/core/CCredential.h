@@ -64,6 +64,7 @@ public:
 	~CCredential();
 	HRESULT Initialize(PCWSTR username = nullptr, PCWSTR userSid = nullptr);
 	HRESULT FullReset();
+	bool AutoSubmitReady() const;
 	void Retire();
 
 private:
@@ -75,12 +76,17 @@ private:
 	HRESULT Authenticate(IQueryContinueWithStatus* query);
 	struct UsbOperation;
 	HRESULT AuthenticateUsb(IQueryContinueWithStatus* query);
+	bool WatchUsb();
+	void StopUsbWatch();
+	void OnUsbReady();
+	static LRESULT CALLBACK UsbWindowProc(HWND window, UINT message, WPARAM parameter, LPARAM data);
 	HRESULT VerifyAssertion(const FIDOSignResponse& assertion, IQueryContinueWithStatus* query);
 	void ResetMfa();
 	void ClearPin();
 	HRESULT PackLogon(CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION& serialization);
 
 	LONG _references = 1;
+	std::weak_ptr<Configuration> _owner;
 	std::unique_ptr<Configuration> _configuration;
 	FIELD_STATE_PAIR _states[FID_NUM_FIELDS]{};
 	PCWSTR _status = L"";
@@ -89,6 +95,7 @@ private:
 	localfido::BrokerClient _broker;
 	std::shared_ptr<localfido::AuthenticationChallenge> _challenge;
 	std::shared_ptr<UsbOperation> _usb;
+	HWND _usbWindow = nullptr;
 	std::optional<FIDODevice> _selectedDevice;
 	std::wstring _userSid;
 	std::wstring _sid;

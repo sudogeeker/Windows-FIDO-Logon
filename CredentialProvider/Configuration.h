@@ -19,6 +19,7 @@ public:
 	{
 		ICredentialProviderEvents* events = nullptr;
 		UINT_PTR context = 0;
+		const IConnectableCredentialProviderCredential* autoSubmit = nullptr;
 		CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario = CPUS_INVALID;
 		DWORD flags = 0;
 	} provider;
