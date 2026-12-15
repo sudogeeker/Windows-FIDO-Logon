@@ -30,16 +30,26 @@ namespace
 		const localfido::SignInPolicy defaults;
 		Require(defaults.Mode(CPUS_LOGON, 0, true) == localfido::SignInMode::Fido &&
 			defaults.Mode(CPUS_UNLOCK_WORKSTATION, 0, true) == localfido::SignInMode::Fido &&
-			defaults.Mode(CPUS_CREDUI, CREDUIWIN_SECURE_PROMPT, false) == localfido::SignInMode::Fido,
-			"default policy did not cover interactive remote sessions and Windows credential prompts");
+			defaults.Mode(CPUS_CREDUI, CREDUIWIN_SECURE_PROMPT, false) == localfido::SignInMode::Fido &&
+			defaults.Mode(CPUS_CREDUI, CREDUIWIN_ENUMERATE_ADMINS, false) == localfido::SignInMode::Fido &&
+			defaults.Mode(CPUS_CREDUI, 0, false, true) == localfido::SignInMode::Fido &&
+			defaults.Mode(CPUS_CREDUI, 0, false, false) == localfido::SignInMode::Unhandled &&
+			defaults.Mode(CPUS_CREDUI, CREDUIWIN_ENUMERATE_CURRENT_USER, false, false) == localfido::SignInMode::Unhandled &&
+			defaults.Mode(CPUS_CREDUI, CREDUIWIN_AUTHPACKAGE_ONLY | CREDUIWIN_ENUMERATE_CURRENT_USER, false, false) == localfido::SignInMode::Unhandled &&
+			defaults.Mode(CPUS_CREDUI, CREDUIWIN_GENERIC | CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_SECURE_PROMPT, false, true) == localfido::SignInMode::Unhandled,
+			"default policy did not cover interactive remote sessions and UAC credential prompts only");
 		for (const auto scenario : { CPUS_LOGON, CPUS_UNLOCK_WORKSTATION, CPUS_CREDUI, CPUS_CHANGE_PASSWORD, CPUS_PLAP })
 		for (const bool remote : { false, true })
 		for (const bool rdp : { false, true })
 		for (const bool credUi : { false, true })
+		for (const bool uacHost : { false, true })
 		for (const DWORD flags : { 0ul, static_cast<DWORD>(CREDUIWIN_GENERIC),
 			static_cast<DWORD>(CREDUIWIN_GENERIC | CREDUIWIN_CHECKBOX | CREDUIWIN_PACK_32_WOW),
+			static_cast<DWORD>(CREDUIWIN_GENERIC | CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_SECURE_PROMPT),
 			static_cast<DWORD>(CREDUIWIN_IN_CRED_ONLY | CREDUIWIN_PACK_32_WOW),
 			static_cast<DWORD>(CREDUIWIN_AUTHPACKAGE_ONLY | CREDUIWIN_ENUMERATE_CURRENT_USER),
+			static_cast<DWORD>(CREDUIWIN_ENUMERATE_ADMINS),
+			static_cast<DWORD>(CREDUIWIN_SECURE_PROMPT),
 			static_cast<DWORD>(CREDUIWIN_SECURE_PROMPT | CREDUIWIN_ENUMERATE_ADMINS) })
 		for (const bool active : { false, true })
 		for (int mask = 0; mask < 4; ++mask)
@@ -47,10 +57,11 @@ namespace
 		{
 			const GUID providers[] = { position == 0 ? ours : other, position == 1 ? ours : other };
 			BOOL allowed[] = { (mask & 1) != 0, (mask & 2) != 0 };
+			const bool uacCredUi = uacHost || (flags & localfido::kProtectedCredUiFlags) != 0;
 			const bool handled = ((!remote || rdp) && (scenario == CPUS_LOGON || scenario == CPUS_UNLOCK_WORKSTATION)) ||
-				(credUi && scenario == CPUS_CREDUI && !(flags & CREDUIWIN_GENERIC));
+				(credUi && scenario == CPUS_CREDUI && !(flags & CREDUIWIN_GENERIC) && uacCredUi);
 			const localfido::SignInPolicy policy{ rdp, credUi, active };
-			const auto mode = policy.Mode(scenario, flags, remote);
+			const auto mode = policy.Mode(scenario, flags, remote, uacHost);
 			Require((mode != localfido::SignInMode::Unhandled) == handled &&
 				localfido::FilterProviders(mode, ours, providers, allowed, 2) == S_OK, "unexpected filtering scope");
 			for (int index = 0; index < 2; ++index)

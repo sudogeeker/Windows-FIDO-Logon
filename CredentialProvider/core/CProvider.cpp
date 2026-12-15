@@ -30,7 +30,8 @@ HRESULT CProvider::SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario,
 	if ((_configuration->provider.scenario == CPUS_CREDUI) != (scenario == CPUS_CREDUI)) _users.Reset();
 	_configuration->provider.scenario = CPUS_INVALID;
 	_configuration->isRemoteSession = localfido::RemoteSession();
-	const auto mode = localfido::SignInPolicy::Read().Mode(scenario, flags, _configuration->isRemoteSession);
+	const bool uacHost = scenario == CPUS_CREDUI && localfido::UacCredUiHost();
+	const auto mode = localfido::SignInPolicy::Read().Mode(scenario, flags, _configuration->isRemoteSession, uacHost);
 	if (mode != localfido::SignInMode::Fido)
 		return E_NOTIMPL;
 	_configuration->useHostUsb = scenario != CPUS_CREDUI && _configuration->isRemoteSession && RegistryReader::UseHostUsbForRdp();

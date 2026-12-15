@@ -9,6 +9,8 @@ namespace localfido
 {
 	enum class SignInMode { Unhandled, Native, Fido };
 
+	inline constexpr DWORD kProtectedCredUiFlags = CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_SECURE_PROMPT;
+
 	struct SignInPolicy
 	{
 		bool protectRdp = true;
@@ -16,11 +18,14 @@ namespace localfido
 		bool useFido = true;
 
 		static SignInPolicy Read() noexcept;
-		SignInMode Mode(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD flags, bool remote) const noexcept
+		SignInMode Mode(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD flags, bool remote,
+			bool uacHost = false) const noexcept
 		{
 			if (scenario == CPUS_CREDUI)
 			{
-				if (!protectCredUI || (flags & CREDUIWIN_GENERIC)) return SignInMode::Unhandled;
+				if (!protectCredUI || (flags & CREDUIWIN_GENERIC) ||
+					(!(flags & kProtectedCredUiFlags) && !uacHost))
+					return SignInMode::Unhandled;
 			}
 			else if ((scenario != CPUS_LOGON && scenario != CPUS_UNLOCK_WORKSTATION) || (remote && !protectRdp))
 				return SignInMode::Unhandled;
@@ -29,6 +34,7 @@ namespace localfido
 	};
 
 	bool RemoteSession() noexcept;
+	bool UacCredUiHost() noexcept;
 	bool CurrentLocalSid(std::wstring& sid);
 	bool PermittedCredUiUser(DWORD flags, const std::wstring& username, const std::wstring& sid);
 	HRESULT NegotiatePackage(ULONG& package) noexcept;

@@ -165,6 +165,16 @@ namespace
 		checkStatus(CPFS_DISPLAY_IN_SELECTED_TILE, UiText(UiTextId::EnterPasswordPrompt));
 		Require(SUCCEEDED(credential.SetDeselected()), "CredUI deselection failed");
 		checkStatus(CPFS_HIDDEN, L"");
+		CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE response{};
+		CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION serialization{};
+		PWSTR statusText = nullptr;
+		CREDENTIAL_PROVIDER_STATUS_ICON icon = CPSI_NONE;
+		Require(SUCCEEDED(credential.GetSerialization(&response, &serialization, &statusText, &icon)) &&
+			response == CPGSR_NO_CREDENTIAL_NOT_FINISHED && !serialization.rgbSerialization &&
+			statusText && wcscmp(statusText, UiText(UiTextId::EnterPasswordPrompt)) == 0 && icon == CPSI_ERROR,
+			"CredUI GetSerialization did not return the error status");
+		CoTaskMemFree(statusText);
+		checkStatus(CPFS_HIDDEN, L"");
 	}
 
 	void TestCredentialCallbacks()

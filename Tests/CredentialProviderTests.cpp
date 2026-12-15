@@ -551,10 +551,25 @@ namespace
 					!RegistryReader::PolicyEnabled(L"RequireKeyForManagement"), "unrelated policy default changed");
 				GUID providers[] = { CLSID_CSample, GUID_NULL };
 				BOOL allowed[] = { TRUE, TRUE };
-				constexpr DWORD generic = CREDUIWIN_GENERIC | CREDUIWIN_CHECKBOX | CREDUIWIN_PACK_32_WOW;
-				Check(SUCCEEDED(filter->Filter(CPUS_CREDUI, generic, providers, allowed, 2)) &&
-					allowed[0] && allowed[1] && provider->SetUsageScenario(CPUS_CREDUI, generic) == E_NOTIMPL,
-					"DLL intercepted generic CredUI");
+				for (const DWORD excluded : {
+					static_cast<DWORD>(CREDUIWIN_GENERIC | CREDUIWIN_CHECKBOX | CREDUIWIN_PACK_32_WOW),
+					static_cast<DWORD>(CREDUIWIN_GENERIC | CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_SECURE_PROMPT),
+					0ul,
+					static_cast<DWORD>(CREDUIWIN_ENUMERATE_CURRENT_USER),
+					static_cast<DWORD>(CREDUIWIN_AUTHPACKAGE_ONLY | CREDUIWIN_ENUMERATE_CURRENT_USER),
+					static_cast<DWORD>(CREDUIWIN_IN_CRED_ONLY | CREDUIWIN_PACK_32_WOW) })
+				{
+					allowed[0] = allowed[1] = TRUE;
+					Check(SUCCEEDED(filter->Filter(CPUS_CREDUI, excluded, providers, allowed, 2)) &&
+						allowed[0] && allowed[1] && provider->SetUsageScenario(CPUS_CREDUI, excluded) == E_NOTIMPL,
+						"DLL intercepted generic or non-UAC CredUI");
+				}
+				allowed[0] = allowed[1] = TRUE;
+				Check(SUCCEEDED(filter->Filter(CPUS_CREDUI, CREDUIWIN_ENUMERATE_ADMINS, providers, allowed, 2)) &&
+					(allowed[0] != FALSE) == (!item.credUi || item.active) &&
+					(allowed[1] != FALSE) == (!item.credUi || !item.active) &&
+					provider->SetUsageScenario(CPUS_CREDUI, CREDUIWIN_ENUMERATE_ADMINS) == (item.credUi && item.active ? S_OK : E_NOTIMPL),
+					"DLL mishandled admin UAC CredUI");
 				for (const auto scenario : { CPUS_LOGON, CPUS_UNLOCK_WORKSTATION, CPUS_CREDUI })
 				{
 					const DWORD flags = scenario == CPUS_CREDUI ? CREDUIWIN_IN_CRED_ONLY | CREDUIWIN_SECURE_PROMPT : 0;
@@ -650,12 +665,23 @@ namespace
 		Check(FAILED(localfido::ReadIdentity(packed, true, identity)), "WOW offset overflow accepted");
 	}
 
-	bool Submit(ICredentialProviderCredential* tile, Packed& output)
+	struct SubmitStatus
+	{
+		std::wstring text;
+		CREDENTIAL_PROVIDER_STATUS_ICON icon = CPSI_NONE;
+	};
+
+	bool Submit(ICredentialProviderCredential* tile, Packed& output, SubmitStatus* feedback = nullptr)
 	{
 		CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE result{};
 		CREDENTIAL_PROVIDER_STATUS_ICON icon{};
 		PWSTR message = nullptr;
 		const HRESULT status = tile->GetSerialization(&result, &output.value, &message, &icon);
+		if (feedback)
+		{
+			feedback->text = message ? message : L"";
+			feedback->icon = icon;
+		}
 		CoTaskMemFree(message);
 		Check(SUCCEEDED(status), "GetSerialization failed");
 		const bool finished = result == CPGSR_RETURN_CREDENTIAL_FINISHED;
@@ -664,11 +690,29 @@ namespace
 		return finished;
 	}
 
-	bool SubmitUsb(ICredentialProviderCredential* tile, Packed& output)
+	bool SubmitUsb(ICredentialProviderCredential* tile, Packed& output, SubmitStatus* feedback = nullptr)
 	{
-		if (Submit(tile, output)) return true;
+		if (Submit(tile, output, feedback)) return true;
+		if (Text(tile, FID_SMALL_TEXT) != UiText(UiTextId::WaitingForKey)) return false;
 		PumpUntil([&] { return Text(tile, FID_SMALL_TEXT) != UiText(UiTextId::WaitingForKey); });
-		return false;
+		return Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::KeyVerified) && Submit(tile, output, feedback);
+	}
+
+	void CheckCredUiError(ICredentialProviderCredential* tile, const SubmitStatus& feedback, UiTextId expected,
+		bool allowAsyncFallback = false)
+	{
+		const std::wstring want = UiText(expected);
+		const std::wstring inlineText = Text(tile, FID_SMALL_TEXT);
+		if (!feedback.text.empty())
+		{
+			Check(feedback.text == want && feedback.icon == CPSI_ERROR && inlineText.empty(),
+				"CredUI duplicated or altered a synchronous error message");
+			CheckState(tile, FID_SMALL_TEXT, CPFS_HIDDEN, CPFIS_NONE);
+			return;
+		}
+		Check(allowAsyncFallback && feedback.icon == CPSI_NONE && inlineText == want,
+			"CredUI dropped or misplaced an error message");
+		CheckState(tile, FID_SMALL_TEXT, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_NONE);
 	}
 
 	void TestCredUiAutoSubmit(const std::wstring& username, const std::wstring& sid, bool native)
@@ -772,10 +816,12 @@ namespace
 			ceremony.devices = 0;
 			unflagged.SetStringValue(FID_PASSWORD, L"test-only");
 			const bool secure = desktop == localfido::CredUiDesktop::Secure;
-			Check(!SubmitUsb(unflaggedTile, output) && !ceremony.asserted && !ceremony.verified &&
-				ceremony.cancelled == 1 && ceremony.scans == (secure ? 1 : 0) &&
-				Text(unflaggedTile, FID_SMALL_TEXT) == UiText(secure ? UiTextId::NoSecurityKeyDetected : UiTextId::WindowsPromptUnavailable),
+			SubmitStatus feedback;
+			Check(!SubmitUsb(unflaggedTile, output, &feedback) && !ceremony.asserted && !ceremony.verified &&
+				ceremony.cancelled == 1 && ceremony.scans == (secure ? 1 : 0),
 				"unflagged secure or unknown desktop launched Windows UI or chose the wrong transport");
+			CheckCredUiError(unflaggedTile, feedback,
+				secure ? UiTextId::NoSecurityKeyDetected : UiTextId::WindowsPromptUnavailable, secure);
 		}
 		settings->provider.flags = CREDUIWIN_SECURE_PROMPT;
 		CCredential credential(settings);
@@ -787,28 +833,32 @@ namespace
 		};
 		auto requestPin = [&] {
 			enterPassword();
-			Check(!SubmitUsb(tile, output) && ceremony.scans == 1 && !ceremony.asserted && !ceremony.verified &&
+			SubmitStatus pinPrompt;
+			Check(!SubmitUsb(tile, output, &pinPrompt) && ceremony.scans == 1 && !ceremony.asserted && !ceremony.verified &&
+				pinPrompt.text.empty() && pinPrompt.icon == CPSI_NONE &&
 				Text(tile, FID_SMALL_TEXT) == UiText(UiTextId::EnterPinAndTouch), "secure prompt skipped inline PIN");
 			CheckState(tile, FID_SMALL_TEXT, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_NONE);
 			CheckState(tile, FID_FIDO_PIN, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_FOCUSED);
 			Check(!Submit(tile, output) && !ceremony.signedUsb && ceremony.started == 1, "empty PIN resubmitted a key request");
 		};
-		auto checkFailure = [&](UiTextId reason) {
-			Check(!ceremony.asserted && ceremony.cancelled == 1 && Text(tile, FID_SMALL_TEXT) == UiText(reason) &&
+		auto checkFailure = [&](const SubmitStatus& feedback, UiTextId reason) {
+			Check(!ceremony.asserted && ceremony.cancelled == 1 &&
 				Text(tile, FID_PASSWORD).empty() && Text(tile, FID_FIDO_PIN).empty(), "secure failure retained a secret or session");
-			CheckState(tile, FID_SMALL_TEXT, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_NONE);
+			CheckCredUiError(tile, feedback, reason, true);
 			CheckState(tile, FID_PASSWORD, CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_FOCUSED);
 		};
 		ceremony = {};
 		ceremony.devices = 0;
 		enterPassword();
-		Check(!SubmitUsb(tile, output) && !ceremony.verified && !ceremony.signedUsb, "missing key accepted");
-		checkFailure(UiTextId::NoSecurityKeyDetected);
+		SubmitStatus feedback;
+		Check(!SubmitUsb(tile, output, &feedback) && !ceremony.verified && !ceremony.signedUsb, "missing key accepted");
+		checkFailure(feedback, UiTextId::NoSecurityKeyDetected);
 		ceremony = {};
 		requestPin();
 		tile->SetStringValue(FID_FIDO_PIN, L"9999");
-		Check(!SubmitUsb(tile, output) && !ceremony.verified, "wrong initial PIN reached the Broker");
-		checkFailure(UiTextId::KeyVerificationFailed);
+		feedback = {};
+		Check(!SubmitUsb(tile, output, &feedback) && !ceremony.verified, "wrong initial PIN reached the Broker");
+		checkFailure(feedback, UiTextId::KeyVerificationFailed);
 		for (const int result : { FIDO_ERR_PIN_INVALID, FIDO_ERR_KEEPALIVE_CANCEL, FIDO_ERR_USER_ACTION_TIMEOUT, FIDO_OK })
 		{
 			ceremony = {};
@@ -816,9 +866,10 @@ namespace
 			ceremony.usbStatus = result;
 			requestPin();
 			tile->SetStringValue(FID_FIDO_PIN, L"1234");
-			Check(!SubmitUsb(tile, output) && ceremony.signedUsb == 1 && ceremony.verified == (result == FIDO_OK ? 1 : 0),
+			feedback = {};
+			Check(!SubmitUsb(tile, output, &feedback) && ceremony.signedUsb == 1 && ceremony.verified == (result == FIDO_OK ? 1 : 0),
 				"secure prompt bypassed device or Broker verification");
-			checkFailure(result == FIDO_ERR_PIN_INVALID ? UiTextId::KeyVerificationFailed :
+			checkFailure(feedback, result == FIDO_ERR_PIN_INVALID ? UiTextId::KeyVerificationFailed :
 				result == FIDO_ERR_KEEPALIVE_CANCEL ? UiTextId::KeyVerificationCancelled :
 				result == FIDO_OK ? UiTextId::KeyVerificationIncomplete : UiTextId::KeyVerificationExpired);
 		}
@@ -826,8 +877,9 @@ namespace
 		ceremony.hasPin = false;
 		ceremony.finish = false;
 		enterPassword();
-		Check(!SubmitUsb(tile, output) && ceremony.usbVerified, "key with onboard verification skipped Broker");
-		checkFailure(UiTextId::KeyVerificationIncomplete);
+		feedback = {};
+		Check(!SubmitUsb(tile, output, &feedback) && ceremony.usbVerified, "key with onboard verification skipped Broker");
+		checkFailure(feedback, UiTextId::KeyVerificationIncomplete);
 
 		ceremony = {};
 		const auto gate = ceremony.gate = std::make_shared<TouchGate>();
@@ -851,10 +903,11 @@ namespace
 		Check(SUCCEEDED(remote.Initialize(username.c_str(), sid.c_str())), "remote secure CredUI initialization");
 		auto remoteTile = static_cast<IConnectableCredentialProviderCredential*>(&remote);
 		remote.SetStringValue(FID_PASSWORD, L"test-only");
-		Check(!Submit(remoteTile, output) && !ceremony.asserted && !ceremony.scans && !ceremony.verified &&
-			ceremony.cancelled == 1 && Text(remoteTile, FID_PASSWORD).empty() &&
-			Text(remoteTile, FID_SMALL_TEXT) == UiText(UiTextId::RemoteKeyUnavailable),
+		feedback = {};
+		Check(!Submit(remoteTile, output, &feedback) && !ceremony.asserted && !ceremony.scans && !ceremony.verified &&
+			ceremony.cancelled == 1 && Text(remoteTile, FID_PASSWORD).empty(),
 			"remote secure CredUI opened a dialog or used host USB");
+		CheckCredUiError(remoteTile, feedback, UiTextId::RemoteKeyUnavailable);
 		ceremony = {};
 		ceremony.enforced = false;
 		WithPolicy({}, [&] {
@@ -909,16 +962,27 @@ void TestSignInScenarios(bool native)
 	if (!localfido::RemoteSession()) TestCredUiAutoSubmit(username, sid, native);
 	ComPtr<ICredentialProvider> provider;
 	Check(SUCCEEDED(CSample_CreateInstance(IID_PPV_ARGS(&provider))), "create CredUI provider");
-	Check(SetScenario(provider.Get(), CPUS_CREDUI) == S_OK, "CredUI not enabled by default");
+	for (const DWORD ignored : { 0ul, static_cast<DWORD>(CREDUIWIN_GENERIC),
+		static_cast<DWORD>(CREDUIWIN_ENUMERATE_CURRENT_USER),
+		static_cast<DWORD>(CREDUIWIN_AUTHPACKAGE_ONLY),
+		static_cast<DWORD>(CREDUIWIN_AUTHPACKAGE_ONLY | CREDUIWIN_ENUMERATE_CURRENT_USER),
+		static_cast<DWORD>(CREDUIWIN_IN_CRED_ONLY),
+		static_cast<DWORD>(CREDUIWIN_PACK_32_WOW),
+		static_cast<DWORD>(CREDUIWIN_GENERIC | CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_SECURE_PROMPT) })
+	{
+		Check(SetScenario(provider.Get(), CPUS_CREDUI, ignored) == E_NOTIMPL, "non-UAC or generic CredUI interception");
+	}
+	Check(SetScenario(provider.Get(), CPUS_CREDUI, CREDUIWIN_SECURE_PROMPT) == S_OK, "secure CredUI not enabled by default");
 	CheckCount(provider.Get(), 1);
-	Check(SetScenario(provider.Get(), CPUS_CREDUI, CREDUIWIN_GENERIC) == E_NOTIMPL, "generic CredUI interception");
-	Check(SUCCEEDED(SetScenario(provider.Get(), CPUS_CREDUI, CREDUIWIN_ENUMERATE_CURRENT_USER)), "current-user prompt rejected");
+	Check(SetScenario(provider.Get(), CPUS_CREDUI, CREDUIWIN_ENUMERATE_ADMINS) == S_OK, "admin UAC CredUI not enabled by default");
+	CheckCount(provider.Get(), 1);
+	Check(SUCCEEDED(SetScenario(provider.Get(), CPUS_CREDUI, CREDUIWIN_SECURE_PROMPT | CREDUIWIN_ENUMERATE_CURRENT_USER)), "current-user prompt rejected");
 	CheckCount(provider.Get(), 1);
 	ComPtr<ICredentialProviderCredential> current;
 	Check(SUCCEEDED(provider->GetCredentialAt(0, &current)), "current-user prompt missing");
 	CheckSid(current.Get(), sid.c_str());
 	Check(current->SetStringValue(FID_USERNAME, L"other") == E_ACCESSDENIED, "current-user restriction lost");
-	Check(SUCCEEDED(SetScenario(provider.Get(), CPUS_CREDUI, CREDUIWIN_AUTHPACKAGE_ONLY)), "CredUI package restriction rejected");
+	Check(SUCCEEDED(SetScenario(provider.Get(), CPUS_CREDUI, CREDUIWIN_SECURE_PROMPT | CREDUIWIN_AUTHPACKAGE_ONLY)), "CredUI package restriction rejected");
 	CheckCount(provider.Get(), 0);
 	CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION empty{};
 	empty.ulAuthenticationPackage = package + 1;
@@ -927,19 +991,34 @@ void TestSignInScenarios(bool native)
 	empty.ulAuthenticationPackage = package;
 	Check(SUCCEEDED(provider->SetSerialization(&empty)), "Negotiate package rejected");
 	CheckCount(provider.Get(), 1);
-	Check(SUCCEEDED(SetScenario(provider.Get(), CPUS_CREDUI, CREDUIWIN_IN_CRED_ONLY)), "CredUI input restriction rejected");
-	Check(FAILED(provider->SetSerialization(&empty)), "missing required identity accepted");
-	CheckCount(provider.Get(), 0);
+	const bool isAdmin = localfido::PermittedCredUiUser(CREDUIWIN_ENUMERATE_ADMINS, username, sid);
 	Packed hint;
 	hint.value.ulAuthenticationPackage = package;
-	Check(SUCCEEDED(localfido::PackInteractive(computer, username, L"do-not-reuse", false, hint.value)) &&
-		SUCCEEDED(provider->SetSerialization(&hint.value)), "local account hint rejected");
+	Check(SUCCEEDED(localfido::PackInteractive(computer, username, L"do-not-reuse", false, hint.value)), "create CredUI hint");
+	if (!isAdmin)
+	{
+		Check(SUCCEEDED(SetScenario(provider.Get(), CPUS_CREDUI, CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_IN_CRED_ONLY)),
+			"admin UAC input restriction rejected");
+		Check(provider->SetSerialization(&hint.value) == E_ACCESSDENIED, "non-admin accepted for admin UAC prompt");
+	}
+	const DWORD inCredFlags = (isAdmin ? CREDUIWIN_ENUMERATE_ADMINS : CREDUIWIN_SECURE_PROMPT) | CREDUIWIN_IN_CRED_ONLY;
+	Check(SUCCEEDED(SetScenario(provider.Get(), CPUS_CREDUI, inCredFlags)), "CredUI input restriction rejected");
+	Check(FAILED(provider->SetSerialization(&empty)), "missing required identity accepted");
+	CheckCount(provider.Get(), 0);
+	Check(SUCCEEDED(provider->SetSerialization(&hint.value)), "local account hint rejected");
 	CheckCount(provider.Get(), 1);
 	ComPtr<ICredentialProviderCredential> tile;
 	Check(SUCCEEDED(provider->GetCredentialAt(0, &tile)), "CredUI did not enumerate input");
 	CheckSid(tile.Get(), sid.c_str());
 	CheckState(tile.Get(), FID_SMALL_TEXT, CPFS_HIDDEN, CPFIS_NONE);
 	Check(Text(tile.Get(), FID_PASSWORD).empty() && Text(tile.Get(), FID_LARGE_TEXT) == username, "password reused or account hidden");
+	auto interactiveSettings = std::make_shared<Configuration>();
+	interactiveSettings->provider.scenario = CPUS_CREDUI;
+	interactiveSettings->isRemoteSession = localfido::RemoteSession();
+	CCredential interactiveCredential(interactiveSettings);
+	Check(SUCCEEDED(interactiveCredential.Initialize(username.c_str(), sid.c_str())), "interactive CredUI initialization");
+	ICredentialProviderCredential* webAuthnTile = isAdmin ? tile.Get() :
+		static_cast<IConnectableCredentialProviderCredential*>(&interactiveCredential);
 	auto settings = std::make_shared<Configuration>();
 	settings->provider.scenario = CPUS_LOGON;
 	settings->isRemoteSession = true;
@@ -969,18 +1048,19 @@ void TestSignInScenarios(bool native)
 		ceremony.begin = failure.begin;
 		ceremony.sign = failure.sign;
 		ceremony.finish = failure.finish;
-		Check(SUCCEEDED(tile->SetStringValue(FID_PASSWORD, L"test-only")), "CredUI password entry failed");
+		Check(SUCCEEDED(webAuthnTile->SetStringValue(FID_PASSWORD, L"test-only")), "CredUI password entry failed");
 		Packed output;
+		SubmitStatus feedback;
 		const int challenges = failure.begin ? 1 : 0;
 		const int verifications = failure.begin && SUCCEEDED(failure.sign) ? 1 : 0;
-		Check(!Submit(tile.Get(), output) && ceremony.started == 1 && ceremony.sid == sid &&
+		Check(!Submit(webAuthnTile, output, &feedback) && ceremony.started == 1 && ceremony.sid == sid &&
 			ceremony.asserted == challenges && ceremony.verified == verifications &&
 			ceremony.cancelled == challenges, "CredUI failed open or leaked a challenge");
 		const auto remoteMessage = failure.message == UiTextId::WindowsKeyUnavailable || failure.message == UiTextId::WindowsPromptUnavailable ?
 			UiTextId::RemoteKeyUnavailable : failure.message;
 		const auto expected = localfido::RemoteSession() ? remoteMessage : failure.message;
-		Check(Text(tile.Get(), FID_SMALL_TEXT) == UiText(expected) && Text(tile.Get(), FID_PASSWORD).empty(),
-			"CredUI lost the failure reason or retained the password");
+		Check(Text(webAuthnTile, FID_PASSWORD).empty(), "CredUI retained the password after failure");
+		CheckCredUiError(webAuthnTile, feedback, expected);
 		remote.SetStringValue(FID_PASSWORD, L"test-only");
 		Check(FAILED(remote.Connect(nullptr)) && ceremony.started == 2 && ceremony.asserted == 2 * challenges &&
 			ceremony.verified == 2 * verifications && ceremony.cancelled == 2 * challenges,
@@ -1000,10 +1080,11 @@ void TestSignInScenarios(bool native)
 	TestPolicy enforced;
 	enforced.enforcedSid = sid;
 	WithPolicy(enforced, [&] {
-		tile->SetStringValue(FID_PASSWORD, L"test-only");
+		webAuthnTile->SetStringValue(FID_PASSWORD, L"test-only");
 		Packed output;
-		Check(!Submit(tile.Get(), output) && Text(tile.Get(), FID_SMALL_TEXT) == UiText(UiTextId::MfaPolicyUnavailable),
-			"CredUI accepted a password-only decision for a protected SID");
+		SubmitStatus feedback;
+		Check(!Submit(webAuthnTile, output, &feedback), "CredUI accepted a password-only decision for a protected SID");
+		CheckCredUiError(webAuthnTile, feedback, UiTextId::MfaPolicyUnavailable);
 		remote.SetStringValue(FID_PASSWORD, L"test-only");
 		Check(FAILED(remote.Connect(nullptr)), "remote logon accepted a password-only decision for a protected SID");
 		CheckNoSerialization(remoteTile);
@@ -1046,14 +1127,20 @@ void TestSignInScenarios(bool native)
 		"verified password change not packed");
 	for (DWORD flags : { 0ul, static_cast<DWORD>(CREDUIWIN_PACK_32_WOW) })
 	{
-		Check(SUCCEEDED(SetScenario(provider.Get(), CPUS_CREDUI, flags)), "CredUI usage rejected");
+		ceremony = {};
+		if (!isAdmin) ceremony.hasPin = false;
+		const DWORD scenarioFlags = (isAdmin ? CREDUIWIN_ENUMERATE_ADMINS : CREDUIWIN_SECURE_PROMPT) | flags;
+		Check(SUCCEEDED(SetScenario(provider.Get(), CPUS_CREDUI, scenarioFlags)), "CredUI usage rejected");
 		CheckCount(provider.Get(), 1);
 		tile.Reset();
 		Check(SUCCEEDED(provider->GetCredentialAt(0, &tile)), "CredUI tile not found");
+		if (!isAdmin && localfido::RemoteSession()) continue;
 		tile->SetStringValue(FID_USERNAME, username.c_str());
 		tile->SetStringValue(FID_PASSWORD, L"test-only");
 		Packed packed;
-		Check(Submit(tile.Get(), packed) && packed.value.ulAuthenticationPackage == package, "CredUI not packed");
+		const bool finished = isAdmin ? Submit(tile.Get(), packed) : SubmitUsb(tile.Get(), packed);
+		Check(finished && packed.value.ulAuthenticationPackage == package, "CredUI not packed");
+		Check(ceremony.started == 1 && ceremony.verified == 1, "CredUI packing repeated or skipped verification");
 		wchar_t user[257]{}, domain[257]{}, password[257]{};
 		DWORD users = ARRAYSIZE(user), domains = ARRAYSIZE(domain), passwords = ARRAYSIZE(password);
 		Check(CredUnPackAuthenticationBufferW(flags ? CRED_PACK_WOW_BUFFER : 0, packed.value.rgbSerialization,

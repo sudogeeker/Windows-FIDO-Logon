@@ -7,12 +7,12 @@ Administrators can copy `WindowsFidoLogon.admx` and `en-US\WindowsFidoLogon.adml
 | Value | Not configured | Effect when enabled (`1`) |
 | --- | --- | --- |
 | `ProtectRdp` | On | Protect host-side remote interactive logon and unlock when Windows invokes LogonUI. |
-| `ProtectCredUI` | On | Protect applicable Windows credential prompts, including UAC that asks for credentials. |
+| `ProtectCredUI` | On | Protect UAC and secure-desktop Windows credential prompts that ask for credentials. |
 | `UseHostUsbForRdp` | Off | Use a host-accessible USB key instead of Windows WebAuthn for remote logon/unlock only. |
 | `RequireBackupKey` | Off | Require two registered credentials to enable and retain enforcement. |
 | `RequireKeyForManagement` | Off | Require proof from an existing key for management changes when keys already exist. |
 
-**Disabled** (`0`) excludes only that policy. For the first two policies, deleting a value restores protection; unreadable or malformed values do not disable it. These policies do not change NLA or enable redirection. A generic prompt or yes/no UAC consent does not ask this provider for Windows credentials.
+**Disabled** (`0`) excludes only that policy. For the first two policies, deleting a value restores protection; unreadable or malformed values do not disable it. These policies do not change NLA or enable redirection. Generic prompts, yes/no UAC consent, and ordinary desktop application prompts (such as Windows Hello PIN/biometric verification) are left to Windows.
 
 Local secure-desktop UAC requires direct USB access and uses the original credential prompt for PIN entry. Protected remote secure-desktop credential prompts are denied. `UseHostUsbForRdp` applies only to remote interactive sign-in and unlock.
 

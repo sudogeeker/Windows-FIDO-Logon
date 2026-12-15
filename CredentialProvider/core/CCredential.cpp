@@ -733,9 +733,13 @@ HRESULT CCredential::GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESP
 		if (credUi || !_passwordChangeAuthorized || fields.newPassword1.empty() || fields.newPassword1 != fields.newPassword2)
 		{
 			const PCWSTR message = UiText(UiTextId::PasswordUpdateFailed);
-			SetStatus(message, nullptr);
-			SHStrDupW(message, statusText);
-			*statusIcon = CPSI_ERROR;
+			if (SUCCEEDED(SHStrDupW(message, statusText)))
+			{
+				*statusIcon = CPSI_ERROR;
+				if (credUi) SetStatus(L"", nullptr);
+				else SetStatus(message, nullptr);
+			}
+			else SetStatus(message, nullptr);
 			return S_OK;
 		}
 		_passwordChangeAuthorized = false;
@@ -744,10 +748,10 @@ HRESULT CCredential::GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESP
 	{
 		if (credUi && !_authorizedUntil && FAILED(Connect(nullptr)))
 		{
-			if (*_status)
+			if (*_status && SUCCEEDED(SHStrDupW(_status, statusText)))
 			{
-				SHStrDupW(_status, statusText);
 				*statusIcon = CPSI_ERROR;
+				SetStatus(L"", nullptr);
 			}
 			return S_OK;
 		}
@@ -755,7 +759,9 @@ HRESULT CCredential::GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESP
 		if (GetTickCount64() >= std::exchange(_authorizedUntil, 0))
 		{
 			FullReset();
-			SetStatus(UiText(UiTextId::KeyVerificationExpired), nullptr);
+			const PCWSTR message = UiText(UiTextId::KeyVerificationExpired);
+			if (credUi && SUCCEEDED(SHStrDupW(message, statusText))) *statusIcon = CPSI_ERROR;
+			else SetStatus(message, nullptr);
 			return S_OK;
 		}
 	}
@@ -798,8 +804,7 @@ HRESULT CCredential::ReportResult(NTSTATUS status, NTSTATUS substatus, PWSTR* st
 	const bool wrongPassword = status == STATUS_WRONG_PASSWORD || substatus == STATUS_WRONG_PASSWORD;
 	const PCWSTR message = UiText(wrongPassword ? UiTextId::PasswordVerificationFailed : UiTextId::SignInFailed);
 	SetStatus(message, nullptr);
-	SHStrDupW(message, statusText);
-	*statusIcon = CPSI_ERROR;
+	if (SUCCEEDED(SHStrDupW(message, statusText))) *statusIcon = CPSI_ERROR;
 	return S_OK;
 }
 

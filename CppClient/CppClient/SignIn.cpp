@@ -6,6 +6,7 @@
 #include <ntsecapi.h>
 #include <WtsApi32.h>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <string_view>
 
@@ -142,6 +143,29 @@ bool localfido::RemoteSession() noexcept
 	const bool remote = value && size >= sizeof(USHORT) && *reinterpret_cast<USHORT*>(value) != 0;
 	WTSFreeMemory(value);
 	return remote;
+}
+
+bool localfido::UacCredUiHost() noexcept
+{
+	if (const HDESK desktop = GetThreadDesktop(GetCurrentThreadId()))
+	{
+		wchar_t name[64]{};
+		DWORD bytes = 0;
+		if (GetUserObjectInformationW(desktop, UOI_NAME, name,
+			static_cast<DWORD>(sizeof(name) - sizeof(wchar_t)), &bytes) &&
+			!_wcsicmp(name, L"Winlogon"))
+			return true;
+	}
+	wchar_t systemDirectory[MAX_PATH]{};
+	const UINT systemLength = GetSystemDirectoryW(systemDirectory, ARRAYSIZE(systemDirectory));
+	if (!systemLength || systemLength >= ARRAYSIZE(systemDirectory)) return false;
+	wchar_t expected[MAX_PATH + 32]{};
+	const int written = swprintf_s(expected, L"%ls%lsconsent.exe", systemDirectory,
+		systemDirectory[systemLength - 1] == L'\\' ? L"" : L"\\");
+	if (written <= 0) return false;
+	wchar_t executable[1024]{};
+	const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+	return length > 0 && length < ARRAYSIZE(executable) && !_wcsicmp(executable, expected);
 }
 
 bool localfido::CurrentLocalSid(std::wstring& sid)

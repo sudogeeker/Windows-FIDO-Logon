@@ -47,9 +47,10 @@
 
 ## 显示与重试行为
 
-- 登录和解锁界面保留 FID_SMALL_TEXT 的位置；CredUI（包括要求输入凭据的 UAC）仅在有消息时显示该行，清空后收起。绑定用户和“其他用户”的初始内容均为空；提交时缺少输入才显示 M18 或 M02，L02 只描述该字段本身，并非持久副标题。
+- 登录和解锁界面保留 `FID_SMALL_TEXT` 的位置。CredUI（包括要求输入凭据的 UAC）仅在有消息时显示该行，清空后收起。绑定用户和“其他用户”的初始内容均为空。提交时缺少输入才显示 M18 或 M02，L02 只描述该字段本身，并非持久副标题。
+- 在 CredUI 中，提供程序通过 `GetSerialization` 的 `*statusText` 返回同步错误时会清空并收起 `FID_SMALL_TEXT`，避免重复显示。异步验证失败或无法分配状态文本时，错误显示在 `FID_SMALL_TEXT` 中。
 - Connect 过程中的提示会同时通过 IQueryContinueWithStatus::SetStatusMessage 和 FID_SMALL_TEXT 提交给 LogonUI；后续消息会替换前一条，完整重置时清空提示。
-- ReportResult 的主状态或子状态为 STATUS_WRONG_PASSWORD 时，在错误区返回 M16；其他一般失败返回 M17。STATUS_LOGON_FAILURE 本身不足以认定密码错误。
+- 在 LogonUI 中，`ReportResult` 的主状态或子状态为 `STATUS_WRONG_PASSWORD` 时返回 M16，其他一般失败返回 M17（`STATUS_LOGON_FAILURE` 本身不足以认定密码错误）。CredUI 不调用 `ReportResult`。凭据提交后的身份验证错误由 Windows 或调用方处理。
 - 密码过期或必须修改时，在错误/警告区返回 M15；修改密码输入校验或打包失败仍返回 M14。
 - PIN 转换为本次设备调用使用的临时值后，立即清空配置、字段缓冲区和 LogonUI 输入框；设备调用结束后清零临时值。
 - 在本机安全桌面的凭据提示中，等待触摸时隐藏 PIN 输入框。密钥验证成功后请求 Windows 自动提交，不再要求重新输入 PIN。
@@ -59,7 +60,7 @@
 
 - CredentialProvider/Localization.h：UiTextId。
 - CredentialProvider/i18n/en-US.h、zh-CN.h：英文、中文原文。Localization.cpp 在编译时校验两份表的长度。
-- CredentialProvider/core/CCredential.cpp：Connect、ReportResult、ClearPin 和字段行为。
+- CredentialProvider/core/CCredential.cpp：Connect、GetSerialization、ReportResult、ClearPin 和字段行为。
 - CredentialProvider/scenario.h：字段可见状态和默认描述标签。
 - X01：提交按钮没有英文底层描述标签；UiFieldLabel 提供本地化默认标签，实际按钮字符串按阶段使用 L09/L10/L11。
 - X02：LogonUI 不显示设备名称，也不提供设备下拉框。检测到多个密钥时，由用户触摸选定设备；PIN 和断言仅发送给该设备。

@@ -20,7 +20,8 @@ HRESULT CSample_CreateInstance(REFIID riid, void** ppv)
 HRESULT CCredentialProviderFilter::Filter(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, DWORD flags,
 	GUID* providers, BOOL* allowed, DWORD count)
 {
-	const auto mode = localfido::SignInPolicy::Read().Mode(scenario, flags, localfido::RemoteSession());
+	const bool uacHost = scenario == CPUS_CREDUI && localfido::UacCredUiHost();
+	const auto mode = localfido::SignInPolicy::Read().Mode(scenario, flags, localfido::RemoteSession(), uacHost);
 	return localfido::FilterProviders(mode, CLSID_WINDOWS_FIDO_LOGON, providers, allowed, count);
 }
 

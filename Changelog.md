@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.4
+
+- Scope `ProtectCredUI` filtering and provider activation to UAC and secure-desktop prompts (`CREDUIWIN_ENUMERATE_ADMINS`, `CREDUIWIN_SECURE_PROMPT`, the `Winlogon` desktop, or `consent.exe`) so ordinary desktop application prompts such as Windows Hello PIN verification (e.g., 1Password) remain handled by Windows.
+- Clear and collapse the inline `FID_SMALL_TEXT` row in `CPUS_CREDUI` when `GetSerialization` returns a synchronous error via `*statusText`, avoiding duplicate inline and error-banner messages.
+- Expand Filter, DLL, and CredUI regression tests for non-UAC pass-through and synchronous CredUI error reporting.
+
 ## 1.1.3
 
 - Hide the PIN field while a local secure UAC prompt waits for the USB key. After the Broker verifies the touch and signature, ask Windows to continue automatically. Some hosts may still require a click on **Continue**, not a second PIN.
