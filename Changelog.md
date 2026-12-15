@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+
+- Remove the blank row between the account name and password in Windows credential prompts, including UAC prompts that request credentials. The row expands for instructions and errors and collapses when cleared. Sign-in and unlock layouts are unchanged.
+
 ## 1.1.1
 
 - Avoid a second Windows key dialog on the UAC secure desktop. Local secure credential prompts use the original PIN field and perform USB work in the background. Touch the key when it flashes, then press Enter to continue.
