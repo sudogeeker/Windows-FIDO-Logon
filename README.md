@@ -25,6 +25,36 @@ Read [architecture](doc/architecture.md), [security boundary](doc/security-model
 
 Test in a disposable VM with a working console recovery path **before enabling MFA**. Key redirection inside an existing session does not guarantee availability at sign-in or on a secure desktop. Elevation prompts and cross-account requests depend on the Windows host process and its permissions. Unsupported protected attempts fail rather than falling back to a password.
 
+### Require credentials for administrator UAC prompts (optional)
+
+If UAC only shows **Yes / No**, Windows is asking for consent, not credentials. To require credentials instead, change the [Windows UAC policy](https://learn.microsoft.com/windows/security/application-security/application-control/user-account-control/settings-and-configuration) for **all administrators in Admin Approval Mode on this PC**. This setting survives restarts unless overridden by policy. It does not enable MFA, change standard-user prompts or configure Windows Hello.
+
+In **64-bit PowerShell as administrator**, check that `EnableLUA` and `PromptOnSecureDesktop` are both `1`. Record the original `ConsentPromptBehaviorAdmin` value and keep this window open for rollback:
+
+```powershell
+Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' | Select-Object EnableLUA,PromptOnSecureDesktop,ConsentPromptBehaviorAdmin
+```
+
+Set `ConsentPromptBehaviorAdmin` to `1` (prompt for credentials on the secure desktop):
+
+```powershell
+Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorAdmin -Type DWord -Value 1
+```
+
+From a **separate, non-elevated PowerShell** at the local console, trigger a test prompt:
+
+```powershell
+Start-Process "$env:SystemRoot\System32\cmd.exe" -Verb RunAs -ArgumentList '/d /c echo Elevation approved & pause'
+```
+
+With MFA enabled for the administrator and `ProtectCredUI` on, verify that Windows requests the account password and security key. Cancel once to confirm the command does not run, then retry and touch the key when prompted.
+
+To restore the previous behavior, run this in the elevated window. Replace `5` (the Windows default) with the value you recorded if different. This does not disable MFA.
+
+```powershell
+Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorAdmin -Type DWord -Value 5
+```
+
 ## Managing keys
 
 Open Manager normally as the local user whose keys you want to manage. Do not start it as another account. Policy changes require administrator approval. If Windows blocks direct USB access, Manager can also request approval for a single registration or test. The approval window shows the original account, SID and action even when another administrator supplies UAC credentials.
